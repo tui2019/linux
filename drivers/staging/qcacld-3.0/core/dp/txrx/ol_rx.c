@@ -1611,6 +1611,35 @@ ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 
 	ol_rx_ind_record_event(msdu_count, OL_RX_INDICATION_POP_START);
 
+	if (qdf_unlikely(cds_get_conparam() != QDF_GLOBAL_MONITOR_MODE &&
+			 wlan_hdd_wondertap_wants_mon_rx() &&
+			 (!peer || (peer->vdev &&
+				    (peer->vdev->opmode == wlan_op_mode_monitor ||
+				     peer->vdev->opmode == wlan_op_mode_ndi))))) {
+		qdf_nbuf_t wt_msdu, wt_next;
+
+		status = htt_rx_mon_amsdu_rx_in_order_pop_ll(htt_pdev,
+							     rx_ind_msg,
+							     &head_msdu,
+							     &tail_msdu,
+							     &msdu_count);
+		if (qdf_unlikely(status == 0))
+			return;
+		htt_rx_msdu_buff_in_order_replenish(htt_pdev, msdu_count);
+		if (!head_msdu)
+			return;
+		qdf_nbuf_set_next(tail_msdu, NULL);
+		wt_msdu = head_msdu;
+		while (wt_msdu) {
+			wt_next = qdf_nbuf_next(wt_msdu);
+			qdf_nbuf_set_next(wt_msdu, NULL);
+			wlan_hdd_wondertap_rx_mon_skb(wt_msdu);
+			qdf_nbuf_free(wt_msdu);
+			wt_msdu = wt_next;
+		}
+		return;
+	}
+
 	/*
 	 * Get a linked list of the MSDUs in the rx in order indication.
 	 * This also attaches each rx MSDU descriptor to the
@@ -1642,7 +1671,9 @@ ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 	/* rx_opt_proc takes a NULL-terminated list of msdu netbufs */
 	qdf_nbuf_set_next(tail_msdu, NULL);
 
-	if (unlikely(wlan_hdd_wondertap_is_active())) {
+	if (unlikely(wlan_hdd_wondertap_is_active() &&
+		     cds_get_conparam() != QDF_GLOBAL_MONITOR_MODE &&
+		     !wlan_hdd_wondertap_wants_mon_rx())) {
 		qdf_nbuf_t wt_msdu = head_msdu;
 		uint8_t wt_vdev_id = (peer && peer->vdev) ?
 				     peer->vdev->vdev_id : 0xff;
@@ -1914,6 +1945,26 @@ void ol_htt_mon_note_chan(struct cdp_pdev *ppdev, int mon_ch)
 	struct ol_txrx_pdev_t *pdev = (struct ol_txrx_pdev_t *)ppdev;
 
 	htt_rx_mon_note_capture_channel(pdev->htt_pdev, mon_ch);
+}
+#endif
+
+#ifdef WLAN_FEATURE_WONDERTAP
+void ol_rx_wondertap_reconfig_ring(void)
+{
+	struct ol_txrx_soc_t *soc = cds_get_context(QDF_MODULE_ID_SOC);
+	ol_txrx_pdev_handle pdev;
+
+	if (!soc)
+		return;
+
+	pdev = ol_txrx_get_pdev_from_pdev_id(soc, OL_TXRX_PDEV_ID);
+	if (!pdev || !pdev->htt_pdev || !htt_h2t_rx_ring_cfg_msg)
+		return;
+
+	if (!pdev->chan_noise_floor)
+		pdev->chan_noise_floor = NORMALIZED_TO_NOISE_FLOOR;
+
+	htt_h2t_rx_ring_cfg_msg(pdev->htt_pdev);
 }
 #endif
 

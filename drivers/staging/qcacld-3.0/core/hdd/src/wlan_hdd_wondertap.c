@@ -124,10 +124,25 @@ module_param(wondertap_tx_chanfreq_zero, int, 0644);
 MODULE_PARM_DESC(wondertap_tx_chanfreq_zero,
 		 "Set WMI_MGMT_TX_SEND_CMDID chanfreq=0 (0=use wt->freq, 1=force 0)");
 
-static int wondertap_raw_decap;
+static int wondertap_raw_decap = 1;
 module_param(wondertap_raw_decap, int, 0644);
 MODULE_PARM_DESC(wondertap_raw_decap,
-		 "Set wmi_vdev_param_rx_decap_type=RAW on wondertap0 (0=no, 1=yes)");
+		 "Set wmi_vdev_param_rx_decap_type=RAW on wondertap0/wt_mon0 (0=no, 1=yes)");
+
+static int wondertap_dyn_mon_ring = 1;
+module_param(wondertap_dyn_mon_ring, int, 0644);
+MODULE_PARM_DESC(wondertap_dyn_mon_ring,
+		 "Dynamically enable HTT monitor RX ring in con_mode=0 (1=yes, 0=no)");
+
+static int wondertap_pdev_raw_decap = 1;
+module_param(wondertap_pdev_raw_decap, int, 0644);
+MODULE_PARM_DESC(wondertap_pdev_raw_decap,
+		 "Set wmi_pdev_param_rx_decap_mode=RAW while wt_mon0 active in con_mode=0 (1=yes, 0=no)");
+
+static int wondertap_sta_coexist;
+module_param(wondertap_sta_coexist, int, 0644);
+MODULE_PARM_DESC(wondertap_sta_coexist,
+		 "Report sta_coexist capability to Wonder/Mosey (0=disconnect STA cleanly, 1=coexist)");
 
 static int wondertap_debug = 1;
 module_param(wondertap_debug, int, 0644);
@@ -172,6 +187,8 @@ struct wlan_hdd_wondertap_ctx {
 	struct hdd_adapter *mon_adapter;
 	bool mon_owned;
 	bool mon_active;
+	bool mon_rx_ring_active;
+	bool pdev_raw_set;
 	uint8_t mon_vdev_id;
 	uint8_t mon_mac_addr[ETH_ALEN];
 
@@ -343,6 +360,11 @@ static void wlan_hdd_wondertap_reset_counters(struct wlan_hdd_wondertap_ctx *wt)
 bool wlan_hdd_wondertap_is_active(void)
 {
 	return READ_ONCE(g_wt.active);
+}
+
+bool wlan_hdd_wondertap_wants_mon_rx(void)
+{
+	return READ_ONCE(g_wt.mon_rx_ring_active);
 }
 
 bool wlan_hdd_wondertap_is_adapter(const struct hdd_adapter *adapter)
@@ -1349,6 +1371,16 @@ static void wlan_hdd_wondertap_teardown_mon_locked(struct wlan_hdd_wondertap_ctx
 	unsigned long flags;
 	bool owned = wt->mon_owned;
 
+	if (wt->mon_rx_ring_active) {
+		WRITE_ONCE(wt->mon_rx_ring_active, false);
+		ol_rx_wondertap_reconfig_ring();
+	}
+	if (wt->pdev_raw_set) {
+		wt->pdev_raw_set = false;
+		wma_cli_set_command(wt->vdev_id, wmi_pdev_param_rx_decap_mode,
+				    2, PDEV_CMD);
+	}
+
 	spin_lock_irqsave(&wt->lock, flags);
 	wt->mon_active = false;
 	wt->mon_adapter = NULL;
@@ -1469,6 +1501,29 @@ static void wlan_hdd_wondertap_setup_mon_locked(struct wlan_hdd_wondertap_ctx *w
 	memcpy(wt->mon_mac_addr, mon_adapter->mac_addr.bytes, ETH_ALEN);
 	wt->mon_active = true;
 	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (wondertap_raw_decap) {
+		ret = wma_cli_set_command(wt->mon_vdev_id,
+					  wmi_vdev_param_rx_decap_type,
+					  0, VDEV_CMD);
+		wt_dbg("aux monitor wmi_vdev_param_rx_decap_type(RAW) -> ret=%d\n",
+		       ret);
+	}
+	if (wondertap_pdev_raw_decap) {
+		ret = wma_cli_set_command(wt->mon_vdev_id,
+					  wmi_pdev_param_rx_decap_mode,
+					  0, PDEV_CMD);
+		wt_dbg("wmi_pdev_param_rx_decap_mode(RAW) -> ret=%d\n", ret);
+		if (ret == 0)
+			wt->pdev_raw_set = true;
+	}
+	if (wondertap_dyn_mon_ring) {
+		WRITE_ONCE(wt->mon_rx_ring_active, true);
+		ol_rx_wondertap_reconfig_ring();
+		pr_info("dynamic HTT monitor RX ring enabled for %s\n",
+			WONDERTAP_MON_IFACE_NAME);
+	}
+
 	pr_info("auxiliary monitor %s active (vdev=%u freq=%u)\n",
 		WONDERTAP_MON_IFACE_NAME, wt->mon_vdev_id, freq);
 	return;
@@ -1494,7 +1549,7 @@ static int wlan_hdd_wondertap_op_get_capabilities(void *handle,
 
 	memset(cap, 0, sizeof(*cap));
 	cap->version = 0;
-	cap->bits.sta_coexist = 1;
+	cap->bits.sta_coexist = wondertap_sta_coexist ? 1 : 0;
 	cap->bits.dynamic_freq = 1;
 	cap->bits.dynamic_fixed_tx_rate = 1;
 	cap->bits.frame_type_filter = 1;
