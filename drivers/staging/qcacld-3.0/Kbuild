@@ -227,7 +227,7 @@ HDD_OBJS +=	$(HDD_SRC_DIR)/wlan_hdd_nan.o
 HDD_OBJS +=	$(HDD_SRC_DIR)/wlan_hdd_nan_datapath.o
 endif
 
-ifeq ($(CONFIG_ANDROID_WONDER), y)
+ifneq ($(filter y m,$(CONFIG_ANDROID_WONDER)),)
 HDD_OBJS +=	$(HDD_SRC_DIR)/wlan_hdd_wondertap.o
 ccflags-y +=	-DWLAN_FEATURE_WONDERTAP
 endif
@@ -3939,15 +3939,15 @@ ccflags-$(CONFIG_OFDM_SCRAMBLER_SEED) += -DWLAN_FEATURE_OFDM_SCRAMBLER_SEED
 ccflags-$(CONFIG_WLAN_FEATURE_MBSSID) += -DWLAN_FEATURE_MBSSID
 ccflags-$(CONFIG_WLAN_FEATURE_P2P_P2P_STA) += -DWLAN_FEATURE_P2P_P2P_STA
 
-ifeq (y,$(findstring y, $(CONFIG_CNSS_GENL) $(CONFIG_CNSS_GENL_MODULE)))
+ifneq ($(filter y m,$(CONFIG_CNSS_GENL) $(CONFIG_CNSS_GENL_MODULE)),)
 ccflags-y += -DCNSS_GENL
 endif
 
-ifeq (y,$(findstring y, $(CONFIG_CNSS_UTILS) $(CONFIG_CNSS_UTILS_MODULE)))
+ifneq ($(filter y m,$(CONFIG_CNSS_UTILS) $(CONFIG_CNSS_UTILS_MODULE)),)
 ccflags-y += -DCNSS_UTILS
 endif
 
-ifeq (y,$(findstring y, $(CONFIG_WCNSS_MEM_PRE_ALLOC) $(CONFIG_WCNSS_MEM_PRE_ALLOC_MODULE)))
+ifneq ($(filter y m,$(CONFIG_WCNSS_MEM_PRE_ALLOC) $(CONFIG_WCNSS_MEM_PRE_ALLOC_MODULE)),)
 ccflags-y += -DCNSS_MEM_PRE_ALLOC
 endif
 

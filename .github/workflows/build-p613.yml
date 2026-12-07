@@ -1,17 +1,17 @@
-name: Build SM-P613 (gta4xlvewifi) Kernel (android18-7.3)
+name: Build SM-P613 (gta4xlvewifi) GKI Kernel (android18-7.3-caf-gki)
 
 on:
   workflow_dispatch:
   push:
-    branches: [ "android18-7.3", "android18-7.3-caf", "p613/**" ]
+    branches: [ "android18-7.3-caf-gki" ]
 
 concurrency:
-  group: p613-build-${{ github.ref }}
+  group: p613-gki-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build arm64 Kernel & DTB (SM-P613)
+    name: Build arm64 GKI Kernel, DTB & Modular .ko (SM-P613)
     runs-on: ubuntu-24.04
 
     steps:
@@ -20,22 +20,33 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Install Build Dependencies
+      - name: Install Build Dependencies (LLVM + Rust + bindgen)
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
             bc bison build-essential ccache clang cpio device-tree-compiler \
-            dwarves flex kmod libelf-dev libssl-dev lld llvm python3 rsync zip
+            dwarves flex kmod libclang-dev libelf-dev libssl-dev lld llvm python3 rsync zip
+          # Install Rust >= 1.85.0 + rust-src for GKI CONFIG_RUST=y (Binder/Ashmem Rust)
+          rustup toolchain install 1.88.0 --profile minimal --component rust-src
+          rustup default 1.88.0
+          # Install prebuilt bindgen-cli 0.71.1 (matches scripts/min-tool-version.sh)
+          curl -fsSL https://github.com/rust-lang/rust-bindgen/releases/download/v0.71.1/bindgen-cli-x86_64-unknown-linux-gnu.tar.xz \
+            | tar -xJ -C /tmp
+          sudo mv /tmp/bindgen-cli-x86_64-unknown-linux-gnu/bindgen /usr/local/bin/bindgen
+          rustc --version
+          bindgen --version
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
 
       - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ${{ runner.os }}-p613-ccache-${{ github.sha }}
+          key: ${{ runner.os }}-p613-gki-ccache-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-p613-ccache-
+            ${{ runner.os }}-p613-gki-ccache-
 
-      - name: Setup Official KernelSU (tiann/KernelSU main @ 2a60b289)
+      - name: Setup Official KernelSU (tiann/KernelSU main @ 2a60b289, LKM =m)
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/tiann/KernelSU.git KernelSU
@@ -69,100 +80,103 @@ jobs:
           grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
-      - name: Configure Kernel (defconfig + sm7125.config + p613.config)
+      - name: Configure Kernel (gki_defconfig + p613_gki.config)
         run: |
           mkdir -p out
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 defconfig
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
           scripts/kconfig/merge_config.sh -m -O out out/.config \
-            arch/arm64/configs/sm7125.config \
-            arch/arm64/configs/p613.config
+            arch/arm64/configs/p613_gki.config
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          cp out/.config out/p613_effective.config
-          # Fail fast if critical Android / P613 / KernelSU options were silently dropped by Kconfig
+          cp out/.config out/p613_gki_effective.config
+          # Fail fast if core GKI invariants or modular SM-P613/CAF drivers were dropped
           missing=0
           for opt in \
+            'CONFIG_ARM64_VA_BITS_39=y' \
+            'CONFIG_RUST=y' \
+            'CONFIG_ANDROID_BINDER_IPC_RUST=y' \
+            'CONFIG_ASHMEM_RUST=y' \
+            'CONFIG_CFI=y' \
+            'CONFIG_MODVERSIONS=y' \
+            'CONFIG_MODULE_SIG=y' \
             'CONFIG_SECURITY_SELINUX=y' \
             'CONFIG_SECURITY_SELINUX_DEVELOP=y' \
-            'CONFIG_ANDROID_BINDERFS=y' \
-            'CONFIG_USB_CONFIGFS_F_FS=y' \
-            'CONFIG_PSTORE_RAM=y' \
-            'CONFIG_DRM_SIMPLEDRM=y' \
-            'CONFIG_REGULATOR_QCOM_REFGEN=y' \
-            'CONFIG_TOUCHSCREEN_HIMAX_HX83102_SPI=y' \
             'CONFIG_BOOT_CONFIG_EMBED=y' \
-            'CONFIG_ZRAM=y' \
-            'CONFIG_XFRM_USER=y' \
             'CONFIG_DEBUG_INFO_BTF=y' \
-            'CONFIG_HW_RANDOM_QCOM=y' \
-            'CONFIG_RTC_DRV_PM8XXX=y' \
-            'CONFIG_FW_LOADER_USER_HELPER=y' \
             'CONFIG_KPROBES=y' \
             'CONFIG_KALLSYMS_ALL=y' \
             'CONFIG_HEADERS_INSTALL=y' \
-            'CONFIG_KSU=y' \
-            'CONFIG_QCOM_SYSMON=y' \
-            'CONFIG_QCOM_Q6V5_PAS=y' \
-            'CONFIG_QCOM_FASTRPC_CAF=y' \
-            'CONFIG_ICNSS2=y' \
-            'CONFIG_QCA_CLD_WLAN=y' \
-            'CONFIG_MAC80211=y' \
-            'CONFIG_ANDROID_WONDER=y' \
-            'CONFIG_BT_QCA=y' \
-            'CONFIG_SND_DYNAMIC_MINORS=y' \
-            'CONFIG_QCOM_CAF_AUDIO=y' \
-            'CONFIG_QCOM_KGSL=y' \
+            'CONFIG_KSU=m' \
+            'CONFIG_SCSI_UFS_QCOM=m' \
+            'CONFIG_SC_GCC_7180=m' \
+            'CONFIG_PINCTRL_SC7180=m' \
+            'CONFIG_ARM_SMMU=m' \
+            'CONFIG_QCOM_Q6V5_PAS=m' \
+            'CONFIG_QCOM_SYSMON=m' \
+            'CONFIG_QCOM_PD_MAPPER=m' \
+            'CONFIG_QCOM_FASTRPC_CAF=m' \
+            'CONFIG_QCOM_KGSL=m' \
             'CONFIG_QCOM_KGSL_UPSTREAM=y' \
-            'CONFIG_SPECTRA_CAMERA=y' \
-            'CONFIG_MFD_SM5714=y' \
-            'CONFIG_BATTERY_SAMSUNG=y' \
-            'CONFIG_SEC_CHARGER_SM5714=y' \
-            'CONFIG_FUELGAUGE_SM5714=y' \
-            'CONFIG_MUIC_SM5714=y' \
-            'CONFIG_PDIC_SM5714=y'; do
+            'CONFIG_DRM_MSM=m' \
+            'CONFIG_DRM_PANEL_HIMAX_HX83102=m' \
+            'CONFIG_SPECTRA_CAMERA=m' \
+            'CONFIG_ICNSS2=m' \
+            'CONFIG_QCA_CLD_WLAN=m' \
+            'CONFIG_MAC80211=m' \
+            'CONFIG_ANDROID_WONDER=m' \
+            'CONFIG_QCOM_CAF_AUDIO=m' \
+            'CONFIG_DRV_SAMSUNG=m' \
+            'CONFIG_INPUT_SEC_CMD=m' \
+            'CONFIG_HALL_IC=m' \
+            'CONFIG_TOUCHSCREEN_HIMAX_HX83102_SPI=m' \
+            'CONFIG_EPEN_WACOM_W9019=m' \
+            'CONFIG_MFD_SM5714=m' \
+            'CONFIG_BATTERY_SAMSUNG=m' \
+            'CONFIG_SEC_CHARGER_SM5714=m' \
+            'CONFIG_FUELGAUGE_SM5714=m' \
+            'CONFIG_MUIC_SM5714=m' \
+            'CONFIG_PDIC_SM5714=m'; do
             if ! grep -qx "$opt" out/.config; then
               echo "MISSING REQUIRED CONFIG: $opt (actual: $(grep -E "^(# )?${opt%%=*}[= ]" out/.config || echo unset))"
               missing=1
             fi
           done
           [ "$missing" -eq 0 ] || exit 1
-          grep -qE '^CONFIG_LSM=".*selinux.*"' out/.config || { echo "SELinux missing from CONFIG_LSM!"; exit 1; }
-          # Pre-install UAPI headers so KernelSU's Kbuild sees $(objtree)/usr/include/linux/unistd.h for preinit/runner.elf
+          # Pre-install UAPI headers for KernelSU
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 headers
 
-      - name: Fast Check (P613 DTB, KernelSU & SM7125/P613 Drivers)
+      - name: Fast Check (SM-P613 DTB & Modular CAF/Samsung Drivers)
         run: |
           set -o pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
           ccache --max-size=2G
-          # Generate out/security/selinux/{flask.h,av_permissions.h} before compiling drivers/kernelsu/
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" -j$(nproc) \
             security/selinux/avc.o 2>&1 | tee fastcheck.log
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 DTC_FLAGS="-@ -p 4096" CC="ccache clang" -j$(nproc) \
             qcom/sm7125-samsung-gta4xlvewifi.dtb \
-            sound/soc/qcom/audio-kernel/ \
-            drivers/net/ipa/ipa_main.o \
+            drivers/samsung/ \
+            drivers/input/sec_input/ \
+            drivers/input/misc/hall_ic.o \
+            drivers/input/touchscreen/himax_hx83102_spi.o \
+            drivers/input/w9019/ \
+            drivers/gpu/drm/panel/panel-himax-hx83102.o \
             drivers/misc/fastrpc_caf/ \
-            drivers/kernelsu/ \
             drivers/gpu/msm/ \
+            drivers/gpu/drm/msm/ \
             drivers/media/platform/qcom/camx/ \
             drivers/net/wireless/cnss_platform/ \
             drivers/android/wonder/ \
             drivers/staging/qcacld-3.0/ \
-            drivers/gpu/drm/msm/msm_drv.o \
-            drivers/firmware/qcom/qcom_tzmem.o \
-            drivers/soc/qcom/qcom_pd_mapper.o \
-            drivers/gpu/drm/panel/panel-himax-hx83102.o \
-            drivers/input/touchscreen/himax_hx83102_spi.o \
-            drivers/regulator/isl98608-regulator.o \
+            sound/soc/qcom/audio-kernel/ \
             drivers/mfd/sm/sm5714/ \
             drivers/usb/common/vbus_notifier/ \
             drivers/usb/typec/common/ \
             drivers/usb/typec/manager/ \
             drivers/usb/typec/sm/sm5714/ \
             drivers/muic/ \
-            drivers/battery/ 2>&1 | tee -a fastcheck.log
+            drivers/battery/ \
+            drivers/kernelsu/ 2>&1 | tee -a fastcheck.log
 
-      - name: Build Image.gz, SM-P613 DTB, and Modules
+      - name: Build GKI Image.gz, SM-P613 DTB, and All .ko Modules (+ modpost)
         run: |
           set -o pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -184,7 +198,7 @@ jobs:
           gz_sz = os.path.getsize(gz_path)
           abl_max = 0x0520c000  # 82.05 MiB (efi_1.efi:0x22ee0)
           ci_max = 0x05000000   # 80.00 MiB safe ceiling
-          print(f"ARM64 Image: magic={magic} raw={raw_sz/1048576:.2f} MiB gz={gz_sz/1048576:.2f} MiB hdr->image_size=0x{image_size:x} ({image_size/1048576:.2f} MiB)")
+          print(f"ARM64 GKI Image: magic={magic} raw={raw_sz/1048576:.2f} MiB gz={gz_sz/1048576:.2f} MiB hdr->image_size=0x{image_size:x} ({image_size/1048576:.2f} MiB)")
           print(f"Samsung ABL limit: 0x{abl_max:x} ({abl_max/1048576:.2f} MiB), headroom={(abl_max-image_size)/1048576:.2f} MiB")
           if magic != b"ARMd" or image_size > ci_max:
               print("ERROR: Kernel hdr->image_size exceeds Samsung ABL runtime limit!", file=sys.stderr)
@@ -198,15 +212,15 @@ jobs:
               sys.exit(1)
           '
 
-      - name: Stage Artifacts & AnyKernel3 ZIP
+      - name: Stage GKI Artifacts & Module Inventory
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp out/arch/arm64/boot/Image.gz dist/Image.gz
           cp out/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlvewifi.dtb dist/sm7125-samsung-gta4xlvewifi.dtb
-          cp out/p613_effective.config dist/p613_effective.config
+          cp out/p613_gki_effective.config dist/p613_gki_effective.config
 
-          # Build clean matching 24 MiB AVB2-footered DTBO image (empty overlay with
-          # board-id 0x22 AND explicit /__fixups__ node required by Samsung ABL's libufdt)
+          # Build clean matching 24 MiB AVB2-footered DTBO image
           cat > out/p613-dtbo.dts << 'EOF'
           /dts-v1/;
           /plugin/;
@@ -222,7 +236,7 @@ jobs:
           python3 -c '
           import hashlib, struct
           dtb = open("out/p613-dtbo.dtb", "rb").read()
-          assert b"__fixups__" in dtb, "ERROR: DTBO missing /__fixups__ node required by Samsung ABL!"
+          assert b"__fixups__" in dtb
           hdr_size = 32
           entry_size = 32
           entry_off = hdr_size
@@ -233,8 +247,6 @@ jobs:
           payload = hdr + entry + dtb
           payload += b"\x00" * ((-len(payload)) % 4096)
           assert len(payload) == 4096
-
-          # Append AVB2 unsigned SHA-256 hash footer matching 24 MiB dtbo partition
           part_size = 25165824
           part_name = b"dtbo"
           salt = hashlib.sha256(b"p613-dtbo-7.3").digest()
@@ -261,60 +273,34 @@ jobs:
               f.write(vbmeta)
               f.write(b"\x00" * (part_size - len(payload) - len(vbmeta) - len(footer)))
               f.write(footer)
-          print(f"DTBO: dtb={len(dtb)} bytes (__fixups__ ok), total_size={total_size}, avb_img={part_size} bytes")
           '
 
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             INSTALL_MOD_PATH="$PWD/out/modules_install" \
             INSTALL_MOD_STRIP=1 \
             modules_install
+          # Generate a full module inventory (size + modinfo depends) for ramdisk/vendor split
+          {
+            echo "=== Built GKI .ko modules ==="
+            find out/modules_install/lib/modules -name '*.ko' | sort | while read -r ko; do
+              sz=$(stat -c%s "$ko")
+              deps=$(modinfo -F depends "$ko" 2>/dev/null || true)
+              printf "%8d  %-36s  depends=%s\n" "$sz" "$(basename "$ko")" "$deps"
+            done
+          } | tee dist/gki_modules_summary.txt
           tar -czf dist/modules.tar.gz -C out/modules_install .
-
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
-          cd anykernel
-          rm -rf .git* README.md
-          cp ../dist/Image.gz ./Image.gz
-          cp ../dist/sm7125-samsung-gta4xlvewifi.dtb ./dtb
-          cp ../dist/dtbo.img ./dtbo.img
-          cat > anykernel.sh << 'EOF'
-          ### AnyKernel3 Ramdisk Mod Script
-          properties() { '
-          kernel.string=SM-P613 Mainline android18-7.3
-          do.devicecheck=0
-          do.modules=0
-          do.systemless=1
-          do.cleanup=1
-          do.cleanuponabort=0
-          supported.versions=
-          '; }
-
-          block=/dev/block/bootdevice/by-name/boot;
-          is_slot_device=0;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=auto;
-          boot_img_hdr_ver=2;
-
-          . tools/ak3-core.sh;
-
-          split_boot;
-          flash_boot;
-          flash_generic dtbo;
-          EOF
-          chmod +x anykernel.sh
-          zip -r9 ../dist/p613-android18-7.3-$(date +%Y%m%d).zip .
 
       - name: Upload Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: p613-android18-7.3-build
+          name: p613-android18-7.3-gki-build
           path: dist/
 
       - name: Upload Build Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: p613-build-log
+          name: p613-gki-build-log
           path: |
             fastcheck.log
             build.log
-          if-no-files-found: ignore

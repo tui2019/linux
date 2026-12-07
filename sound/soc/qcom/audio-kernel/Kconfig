@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config QCOM_CAF_AUDIO
-	bool "Qualcomm CAF Audio stack (audio-kernel-legacy 6.12 + TI TAS256x) for SM-P613"
+	tristate "Qualcomm CAF Audio stack (audio-kernel-legacy 6.12 + TI TAS256x) for SM-P613"
 	depends on ARCH_QCOM && SND_SOC && RPMSG && I2C
 	select SND_SOC_COMPRESS
 	select SND_HWDEP

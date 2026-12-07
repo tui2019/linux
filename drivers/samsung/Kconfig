@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 
 config DRV_SAMSUNG
-	bool "Samsung sysfs class (/sys/class/sec)"
+	tristate "Samsung sysfs class (/sys/class/sec)"
 	default n
 	help
 	  Provides /sys/class/sec/ device class helper used by Samsung

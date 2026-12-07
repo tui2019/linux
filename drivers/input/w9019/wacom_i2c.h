@@ -1,7 +1,7 @@
 #ifndef _LINUX_WACOM_I2C_H_
 #define _LINUX_WACOM_I2C_H_
 
-#ifdef CONFIG_BATTERY_SAMSUNG
+#if IS_ENABLED(CONFIG_BATTERY_SAMSUNG)
 extern unsigned int lpcharge;
 #endif
 

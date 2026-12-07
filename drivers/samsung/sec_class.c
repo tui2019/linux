@@ -73,7 +73,14 @@ static int __init sec_class_create(void)
 	return 0;
 }
 
+static void __exit sec_class_exit(void)
+{
+	if (!IS_ERR_OR_NULL(sec_class))
+		class_destroy(sec_class);
+}
+
 arch_initcall(sec_class_create);
+module_exit(sec_class_exit);
 
 MODULE_DESCRIPTION("Samsung sec sysfs class");
 MODULE_LICENSE("GPL");
