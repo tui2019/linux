@@ -2601,6 +2601,7 @@ ol_txrx_peer_attach(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
 	peer->rssi_dbm = HTT_RSSI_INVALID;
 #endif
 	if ((QDF_GLOBAL_MONITOR_MODE == cds_get_conparam()) &&
+	    vdev->opmode == wlan_op_mode_monitor &&
 	    !pdev->self_peer) {
 		pdev->self_peer = peer;
 		/*

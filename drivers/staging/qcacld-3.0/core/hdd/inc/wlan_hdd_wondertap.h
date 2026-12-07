@@ -43,6 +43,9 @@ bool wlan_hdd_wondertap_is_active(void);
 bool wlan_hdd_wondertap_wants_mon_rx(void);
 bool wlan_hdd_wondertap_is_adapter(const struct hdd_adapter *adapter);
 void ol_rx_wondertap_reconfig_ring(void);
+int hdd_wondertap_switch_fw_mode(struct hdd_context *hdd_ctx,
+				 enum QDF_GLOBAL_MODE next_mode,
+				 bool rtnl_held);
 netdev_tx_t wlan_hdd_wondertap_tx(struct sk_buff *skb,
 				  struct net_device *net_dev);
 void wlan_hdd_wondertap_rx_mgmt(const uint8_t *frame, uint32_t frame_len,

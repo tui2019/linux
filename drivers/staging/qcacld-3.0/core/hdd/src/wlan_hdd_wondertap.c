@@ -129,15 +129,20 @@ module_param(wondertap_raw_decap, int, 0644);
 MODULE_PARM_DESC(wondertap_raw_decap,
 		 "Set wmi_vdev_param_rx_decap_type=RAW on wondertap0/wt_mon0 (0=no, 1=yes)");
 
-static int wondertap_dyn_mon_ring = 1;
+static int wondertap_dyn_mon_ring;
 module_param(wondertap_dyn_mon_ring, int, 0644);
 MODULE_PARM_DESC(wondertap_dyn_mon_ring,
-		 "Dynamically enable HTT monitor RX ring in con_mode=0 (1=yes, 0=no)");
+		 "Dynamically enable HTT monitor RX ring in con_mode=0 (0=no, 1=yes)");
 
-static int wondertap_pdev_raw_decap = 1;
+static int wondertap_pdev_raw_decap;
 module_param(wondertap_pdev_raw_decap, int, 0644);
 MODULE_PARM_DESC(wondertap_pdev_raw_decap,
-		 "Set wmi_pdev_param_rx_decap_mode=RAW while wt_mon0 active in con_mode=0 (1=yes, 0=no)");
+		 "Set wmi_pdev_param_rx_decap_mode=RAW while wt_mon0 active in con_mode=0 (0=no, 1=yes)");
+
+static int wondertap_auto_mon_mode = 1;
+module_param(wondertap_auto_mon_mode, int, 0644);
+MODULE_PARM_DESC(wondertap_auto_mon_mode,
+		 "Seamlessly switch WCN3990 FW to monitor mode during AirDrop without unregistering wlan0 (1=yes, 0=no)");
 
 static int wondertap_sta_coexist;
 module_param(wondertap_sta_coexist, int, 0644);
@@ -189,6 +194,7 @@ struct wlan_hdd_wondertap_ctx {
 	bool mon_active;
 	bool mon_rx_ring_active;
 	bool pdev_raw_set;
+	bool switched_to_mon_mode;
 	uint8_t mon_vdev_id;
 	uint8_t mon_mac_addr[ETH_ALEN];
 
@@ -1418,35 +1424,34 @@ static void wlan_hdd_wondertap_setup_mon_locked(struct wlan_hdd_wondertap_ctx *w
 
 	if (cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {
 		mon_adapter = hdd_get_adapter(hdd_ctx, QDF_MONITOR_MODE);
-		if (!mon_adapter || !mon_adapter->dev) {
-			pr_warn("con_mode=4 active but no QDF_MONITOR_MODE adapter found\n");
+		if (mon_adapter && mon_adapter->dev) {
+			if (!(mon_adapter->dev->flags & IFF_UP)) {
+				if (!rtnl_held)
+					rtnl_lock();
+				ret = dev_open(mon_adapter->dev, NULL);
+				if (!rtnl_held)
+					rtnl_unlock();
+				if (ret) {
+					pr_warn("dev_open(%s) failed: %d\n",
+						mon_adapter->dev->name, ret);
+					return;
+				}
+			}
+
+			wt->mon_adapter = mon_adapter;
+			wt->mon_owned = false;
+			ret = wlan_hdd_wondertap_tune_mon_locked(wt, freq);
+			spin_lock_irqsave(&wt->lock, flags);
+			wt->mon_vdev_id = mon_adapter->deflink->vdev_id;
+			memcpy(wt->mon_mac_addr, mon_adapter->mac_addr.bytes, ETH_ALEN);
+			wt->mon_active = (ret == 0);
+			spin_unlock_irqrestore(&wt->lock, flags);
 			return;
 		}
-		if (!(mon_adapter->dev->flags & IFF_UP)) {
-			if (!rtnl_held)
-				rtnl_lock();
-			ret = dev_open(mon_adapter->dev, NULL);
-			if (!rtnl_held)
-				rtnl_unlock();
-			if (ret) {
-				pr_warn("dev_open(%s) failed: %d\n",
-					mon_adapter->dev->name, ret);
-				return;
-			}
-		}
-
-		wt->mon_adapter = mon_adapter;
-		wt->mon_owned = false;
-		ret = wlan_hdd_wondertap_tune_mon_locked(wt, freq);
-		spin_lock_irqsave(&wt->lock, flags);
-		wt->mon_vdev_id = mon_adapter->deflink->vdev_id;
-		memcpy(wt->mon_mac_addr, mon_adapter->mac_addr.bytes, ETH_ALEN);
-		wt->mon_active = (ret == 0);
-		spin_unlock_irqrestore(&wt->lock, flags);
-		return;
 	}
 
-	if (!wondertap_aux_mon)
+	if (!wondertap_aux_mon &&
+	    cds_get_conparam() != QDF_GLOBAL_MONITOR_MODE)
 		return;
 
 	ret = osif_vdev_sync_create(hdd_ctx->parent_dev, &mon_sync);
@@ -1503,26 +1508,28 @@ static void wlan_hdd_wondertap_setup_mon_locked(struct wlan_hdd_wondertap_ctx *w
 	wt->mon_active = true;
 	spin_unlock_irqrestore(&wt->lock, flags);
 
-	if (wondertap_raw_decap) {
-		ret = wma_cli_set_command(wt->mon_vdev_id,
-					  wmi_vdev_param_rx_decap_type,
-					  0, VDEV_CMD);
-		wt_dbg("aux monitor wmi_vdev_param_rx_decap_type(RAW) -> ret=%d\n",
-		       ret);
-	}
-	if (wondertap_pdev_raw_decap) {
-		ret = wma_cli_set_command(wt->mon_vdev_id,
-					  wmi_pdev_param_rx_decap_mode,
-					  0, PDEV_CMD);
-		wt_dbg("wmi_pdev_param_rx_decap_mode(RAW) -> ret=%d\n", ret);
-		if (ret == 0)
-			wt->pdev_raw_set = true;
-	}
-	if (wondertap_dyn_mon_ring) {
-		WRITE_ONCE(wt->mon_rx_ring_active, true);
-		ol_rx_wondertap_reconfig_ring();
-		pr_info("dynamic HTT monitor RX ring enabled for %s\n",
-			WONDERTAP_MON_IFACE_NAME);
+	if (cds_get_conparam() != QDF_GLOBAL_MONITOR_MODE) {
+		if (wondertap_raw_decap) {
+			ret = wma_cli_set_command(wt->mon_vdev_id,
+						  wmi_vdev_param_rx_decap_type,
+						  0, VDEV_CMD);
+			wt_dbg("aux monitor wmi_vdev_param_rx_decap_type(RAW) -> ret=%d\n",
+			       ret);
+		}
+		if (wondertap_pdev_raw_decap) {
+			ret = wma_cli_set_command(wt->mon_vdev_id,
+						  wmi_pdev_param_rx_decap_mode,
+						  0, PDEV_CMD);
+			wt_dbg("wmi_pdev_param_rx_decap_mode(RAW) -> ret=%d\n", ret);
+			if (ret == 0)
+				wt->pdev_raw_set = true;
+		}
+		if (wondertap_dyn_mon_ring) {
+			WRITE_ONCE(wt->mon_rx_ring_active, true);
+			ol_rx_wondertap_reconfig_ring();
+			pr_info("dynamic HTT monitor RX ring enabled for %s\n",
+				WONDERTAP_MON_IFACE_NAME);
+		}
 	}
 
 	pr_info("auxiliary monitor %s active (vdev=%u freq=%u)\n",
@@ -1619,9 +1626,29 @@ static int wlan_hdd_wondertap_op_init(void **handle,
 	       freq, params->channel.bandwidth, mac_copy, params->bssid,
 	       rtnl_held ? 1 : 0);
 
+	if (wondertap_auto_mon_mode &&
+	    cds_get_conparam() == QDF_GLOBAL_MISSION_MODE) {
+		ret = hdd_wondertap_switch_fw_mode(hdd_ctx,
+						   QDF_GLOBAL_MONITOR_MODE,
+						   rtnl_held);
+		if (ret) {
+			pr_err("seamless switch to MONITOR mode failed: %d\n",
+			       ret);
+			mutex_unlock(&wt->op_lock);
+			return ret;
+		}
+		wt->switched_to_mon_mode = true;
+	}
+
 	ret = osif_vdev_sync_create(hdd_ctx->parent_dev, &vdev_sync);
 	if (ret) {
 		pr_err("osif_vdev_sync_create failed: %d\n", ret);
+		if (wt->switched_to_mon_mode) {
+			wt->switched_to_mon_mode = false;
+			hdd_wondertap_switch_fw_mode(hdd_ctx,
+						     QDF_GLOBAL_MISSION_MODE,
+						     rtnl_held);
+		}
 		mutex_unlock(&wt->op_lock);
 		return ret;
 	}
@@ -1633,6 +1660,12 @@ static int wlan_hdd_wondertap_op_init(void **handle,
 	if (!adapter) {
 		pr_err("hdd_open_adapter(%s, NDI) failed\n", WONDERTAP_IFACE_NAME);
 		osif_vdev_sync_destroy(vdev_sync);
+		if (wt->switched_to_mon_mode) {
+			wt->switched_to_mon_mode = false;
+			hdd_wondertap_switch_fw_mode(hdd_ctx,
+						     QDF_GLOBAL_MISSION_MODE,
+						     rtnl_held);
+		}
 		mutex_unlock(&wt->op_lock);
 		return -ENOMEM;
 	}
@@ -1657,6 +1690,12 @@ static int wlan_hdd_wondertap_op_init(void **handle,
 		hdd_close_adapter(hdd_ctx, adapter, rtnl_held);
 		if (vdev_sync)
 			osif_vdev_sync_destroy(vdev_sync);
+		if (wt->switched_to_mon_mode) {
+			wt->switched_to_mon_mode = false;
+			hdd_wondertap_switch_fw_mode(hdd_ctx,
+						     QDF_GLOBAL_MISSION_MODE,
+						     rtnl_held);
+		}
 		mutex_unlock(&wt->op_lock);
 		return ret;
 	}
@@ -1771,6 +1810,12 @@ err_cleanup:
 	if (vdev_sync)
 		osif_vdev_sync_destroy(vdev_sync);
 
+	if (wt->switched_to_mon_mode) {
+		wt->switched_to_mon_mode = false;
+		hdd_wondertap_switch_fw_mode(hdd_ctx, QDF_GLOBAL_MISSION_MODE,
+					     rtnl_held);
+	}
+
 	mutex_unlock(&wt->op_lock);
 	return ret;
 }
@@ -1852,6 +1897,13 @@ static void wlan_hdd_wondertap_op_deinit(void *handle,
 	}
 
 	pr_info("deinitialized %s (vdev=%u)\n", WONDERTAP_IFACE_NAME, vdev_id);
+
+	if (wt->switched_to_mon_mode && hdd_ctx) {
+		wt->switched_to_mon_mode = false;
+		hdd_wondertap_switch_fw_mode(hdd_ctx, QDF_GLOBAL_MISSION_MODE,
+					     rtnl_held);
+	}
+
 	mutex_unlock(&wt->op_lock);
 }
 
