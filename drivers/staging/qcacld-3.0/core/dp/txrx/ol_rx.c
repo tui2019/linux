@@ -59,7 +59,6 @@
 #include <htt_internal.h>
 #include <wlan_pkt_capture_ucfg_api.h>
 #include <wlan_cfr_ucfg_api.h>
-#include <wlan_hdd_wondertap.h>
 
 #ifndef OL_RX_INDICATION_MAX_RECORDS
 #define OL_RX_INDICATION_MAX_RECORDS 2048
@@ -1611,35 +1610,6 @@ ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 
 	ol_rx_ind_record_event(msdu_count, OL_RX_INDICATION_POP_START);
 
-	if (qdf_unlikely(cds_get_conparam() != QDF_GLOBAL_MONITOR_MODE &&
-			 wlan_hdd_wondertap_wants_mon_rx() &&
-			 (!peer || (peer->vdev &&
-				    (peer->vdev->opmode == wlan_op_mode_monitor ||
-				     peer->vdev->opmode == wlan_op_mode_ndi))))) {
-		qdf_nbuf_t wt_msdu, wt_next;
-
-		status = htt_rx_mon_amsdu_rx_in_order_pop_ll(htt_pdev,
-							     rx_ind_msg,
-							     &head_msdu,
-							     &tail_msdu,
-							     &msdu_count);
-		if (qdf_unlikely(status == 0))
-			return;
-		htt_rx_msdu_buff_in_order_replenish(htt_pdev, msdu_count);
-		if (!head_msdu)
-			return;
-		qdf_nbuf_set_next(tail_msdu, NULL);
-		wt_msdu = head_msdu;
-		while (wt_msdu) {
-			wt_next = qdf_nbuf_next(wt_msdu);
-			qdf_nbuf_set_next(wt_msdu, NULL);
-			wlan_hdd_wondertap_rx_mon_skb(wt_msdu);
-			qdf_nbuf_free(wt_msdu);
-			wt_msdu = wt_next;
-		}
-		return;
-	}
-
 	/*
 	 * Get a linked list of the MSDUs in the rx in order indication.
 	 * This also attaches each rx MSDU descriptor to the
@@ -1670,48 +1640,6 @@ ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 	/* Send the chain of MSDUs to the OS */
 	/* rx_opt_proc takes a NULL-terminated list of msdu netbufs */
 	qdf_nbuf_set_next(tail_msdu, NULL);
-
-	if (unlikely(wlan_hdd_wondertap_is_active() &&
-		     cds_get_conparam() != QDF_GLOBAL_MONITOR_MODE &&
-		     !wlan_hdd_wondertap_wants_mon_rx())) {
-		qdf_nbuf_t wt_msdu = head_msdu;
-		uint8_t wt_vdev_id = (peer && peer->vdev) ?
-				     peer->vdev->vdev_id : 0xff;
-		int32_t nf = pdev->chan_noise_floor ?
-			     pdev->chan_noise_floor : -96;
-
-		while (wt_msdu) {
-			struct htt_host_rx_desc_base *wt_desc =
-				htt_rx_msdu_desc_retrieve(htt_pdev, wt_msdu);
-			struct wlan_hdd_wondertap_rx_meta meta = {0};
-
-			if (wt_desc) {
-				int32_t rssi_val =
-					(int32_t)wt_desc->ppdu_start.rssi_comb +
-					nf;
-
-				meta.tsf = TSF_TIMESTAMP(wt_desc);
-				meta.rssi_dbm = (int8_t)clamp_t(int32_t,
-								rssi_val,
-								-100, -10);
-				meta.seq_num = wt_desc->mpdu_start.seq_num;
-				meta.tid = wt_desc->mpdu_start.tid;
-				meta.decap_format =
-					wt_desc->msdu_start.decap_format;
-				meta.non_qos = wt_desc->attention.non_qos;
-				meta.retry = wt_desc->mpdu_start.retry;
-				meta.more_data = wt_desc->attention.more_data;
-				meta.power_mgmt = wt_desc->attention.power_mgmt;
-				meta.fragment = wt_desc->attention.fragment;
-				meta.order = wt_desc->attention.order;
-			}
-			wlan_hdd_wondertap_rx_data_msdu(wt_vdev_id,
-							qdf_nbuf_data(wt_msdu),
-							qdf_nbuf_len(wt_msdu),
-							&meta);
-			wt_msdu = qdf_nbuf_next(wt_msdu);
-		}
-	}
 
 	/* Packet Capture Mode */
 
@@ -1945,26 +1873,6 @@ void ol_htt_mon_note_chan(struct cdp_pdev *ppdev, int mon_ch)
 	struct ol_txrx_pdev_t *pdev = (struct ol_txrx_pdev_t *)ppdev;
 
 	htt_rx_mon_note_capture_channel(pdev->htt_pdev, mon_ch);
-}
-#endif
-
-#ifdef WLAN_FEATURE_WONDERTAP
-void ol_rx_wondertap_reconfig_ring(void)
-{
-	struct ol_txrx_soc_t *soc = cds_get_context(QDF_MODULE_ID_SOC);
-	ol_txrx_pdev_handle pdev;
-
-	if (!soc)
-		return;
-
-	pdev = ol_txrx_get_pdev_from_pdev_id(soc, OL_TXRX_PDEV_ID);
-	if (!pdev || !pdev->htt_pdev || !htt_h2t_rx_ring_cfg_msg)
-		return;
-
-	if (!pdev->chan_noise_floor)
-		pdev->chan_noise_floor = NORMALIZED_TO_NOISE_FLOOR;
-
-	htt_h2t_rx_ring_cfg_msg(pdev->htt_pdev);
 }
 #endif
 
