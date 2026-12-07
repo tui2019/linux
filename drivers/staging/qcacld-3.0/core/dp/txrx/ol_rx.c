@@ -59,6 +59,7 @@
 #include <htt_internal.h>
 #include <wlan_pkt_capture_ucfg_api.h>
 #include <wlan_cfr_ucfg_api.h>
+#include <wlan_hdd_wondertap.h>
 
 #ifndef OL_RX_INDICATION_MAX_RECORDS
 #define OL_RX_INDICATION_MAX_RECORDS 2048
@@ -1640,6 +1641,46 @@ ol_rx_in_order_indication_handler(ol_txrx_pdev_handle pdev,
 	/* Send the chain of MSDUs to the OS */
 	/* rx_opt_proc takes a NULL-terminated list of msdu netbufs */
 	qdf_nbuf_set_next(tail_msdu, NULL);
+
+	if (unlikely(wlan_hdd_wondertap_is_active())) {
+		qdf_nbuf_t wt_msdu = head_msdu;
+		uint8_t wt_vdev_id = (peer && peer->vdev) ?
+				     peer->vdev->vdev_id : 0xff;
+		int32_t nf = pdev->chan_noise_floor ?
+			     pdev->chan_noise_floor : -96;
+
+		while (wt_msdu) {
+			struct htt_host_rx_desc_base *wt_desc =
+				htt_rx_msdu_desc_retrieve(htt_pdev, wt_msdu);
+			struct wlan_hdd_wondertap_rx_meta meta = {0};
+
+			if (wt_desc) {
+				int32_t rssi_val =
+					(int32_t)wt_desc->ppdu_start.rssi_comb +
+					nf;
+
+				meta.tsf = TSF_TIMESTAMP(wt_desc);
+				meta.rssi_dbm = (int8_t)clamp_t(int32_t,
+								rssi_val,
+								-100, -10);
+				meta.seq_num = wt_desc->mpdu_start.seq_num;
+				meta.tid = wt_desc->mpdu_start.tid;
+				meta.decap_format =
+					wt_desc->msdu_start.decap_format;
+				meta.non_qos = wt_desc->attention.non_qos;
+				meta.retry = wt_desc->mpdu_start.retry;
+				meta.more_data = wt_desc->attention.more_data;
+				meta.power_mgmt = wt_desc->attention.power_mgmt;
+				meta.fragment = wt_desc->attention.fragment;
+				meta.order = wt_desc->attention.order;
+			}
+			wlan_hdd_wondertap_rx_data_msdu(wt_vdev_id,
+							qdf_nbuf_data(wt_msdu),
+							qdf_nbuf_len(wt_msdu),
+							&meta);
+			wt_msdu = qdf_nbuf_next(wt_msdu);
+		}
+	}
 
 	/* Packet Capture Mode */
 

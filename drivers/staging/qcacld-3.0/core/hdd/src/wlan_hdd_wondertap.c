@@ -1,0 +1,1578 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Qualcomm qcacld-3.0 (WCN3990 / Adrastea) WonderTap backend for Google Wonder.
+ *
+ * Implements struct wondertap_ops on top of a dedicated WMI_VDEV_TYPE_NDI
+ * interface ("wondertap0") so drivers/android/wonder can operate without
+ * WMI_VDEV_TYPE_WIFI_PASSTHRU firmware support.
+ */
+
+#define pr_fmt(fmt) "[wlan][wondertap] " fmt
+
+#include <linux/android/wondertap.h>
+#include <linux/atomic.h>
+#include <linux/auxiliary_bus.h>
+#include <linux/completion.h>
+#include <linux/etherdevice.h>
+#include <linux/ieee80211.h>
+#include <linux/ktime.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
+#include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
+#include <linux/skbuff.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
+#include <net/ieee80211_radiotap.h>
+
+#include <wlan_hdd_main.h>
+#include <wlan_hdd_wondertap.h>
+#include "wlan_hdd_nan_datapath.h"
+
+#include <cds_api.h>
+#include <cdp_txrx_cmn.h>
+#include <cdp_txrx_peer_ops.h>
+#include <sme_api.h>
+#include <wlan_mgmt_txrx_utils_api.h>
+#include <wlan_objmgr_peer_obj.h>
+#include <wlan_vdev_mgr_tgt_if_tx_defs.h>
+#include <wma.h>
+#include <wma_internal.h>
+#include <wmi_unified_api.h>
+#include <wmi_unified_param.h>
+
+#define WONDERTAP_IFACE_NAME		"wondertap0"
+#define WONDERTAP_DEFAULT_FREQ		5745
+#define WONDERTAP_TX_QUEUE_MAX		256
+#define WONDERTAP_MAX_PEERS		8
+#define WONDERTAP_TSF_TIMEOUT_MS	100
+#define WONDERTAP_NOISE_FLOOR_DBM	(-96)
+
+#define WONDERTAP_TX_SEND_MGMT_TYPE	0
+#define WONDERTAP_TX_SEND_DATA_TYPE	1
+
+/* Apple AWDL BSSID (00:25:00:ff:94:73) and LLC/SNAP (aa aa 03 00 17 f2 08 00) */
+static const uint8_t apple_awdl_bssid[ETH_ALEN] = {
+	0x00, 0x25, 0x00, 0xff, 0x94, 0x73
+};
+
+static const uint8_t apple_awdl_llc_snap[8] = {
+	0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00
+};
+
+static const uint8_t rfc1042_llc_prefix[6] = {
+	0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00
+};
+
+/* Runtime tunables exposed under /sys/module/wlan/parameters/ */
+static int wondertap_data_frame_type = WONDERTAP_TX_SEND_DATA_TYPE;
+module_param(wondertap_data_frame_type, int, 0644);
+MODULE_PARM_DESC(wondertap_data_frame_type,
+		 "WMI tx_send_params.frame_type for 802.11 Data frames (1=DATA, 0=MGMT)");
+
+static int wondertap_tx_params_valid = 1;
+module_param(wondertap_tx_params_valid, int, 0644);
+MODULE_PARM_DESC(wondertap_tx_params_valid,
+		 "Set tx_params_valid on WMI_MGMT_TX_SEND_CMDID (1=yes, 0=no)");
+
+static int wondertap_retry_limit;
+module_param(wondertap_retry_limit, int, 0644);
+MODULE_PARM_DESC(wondertap_retry_limit,
+		 "Optional retry_limit in wmi_tx_send_params (0=FW default)");
+
+static int wondertap_pktcap_mode = 3;
+module_param(wondertap_pktcap_mode, int, 0644);
+MODULE_PARM_DESC(wondertap_pktcap_mode,
+		 "wmi_vdev_param_packet_capture_mode on wondertap0 (0=off, 1=mgmt, 2=data, 3=both)");
+
+static int wondertap_promisc_mode = 1;
+module_param(wondertap_promisc_mode, int, 0644);
+MODULE_PARM_DESC(wondertap_promisc_mode,
+		 "Set wmi_pdev_param_set_promisc_mode_cmdid while wondertap0 is active");
+
+static int wondertap_auto_peer = 1;
+module_param(wondertap_auto_peer, int, 0644);
+MODULE_PARM_DESC(wondertap_auto_peer,
+		 "Auto-create WMI_PEER_TYPE_NAN_DATA peer for observed Apple AWDL peers");
+
+static int wondertap_debug = 1;
+module_param(wondertap_debug, int, 0644);
+MODULE_PARM_DESC(wondertap_debug, "Enable verbose WonderTap bringup logging");
+
+#define wt_dbg(fmt, ...) do { \
+	if (wondertap_debug) \
+		pr_info(fmt, ##__VA_ARGS__); \
+} while (0)
+
+struct wt_radiotap_hdr {
+	struct ieee80211_radiotap_header hdr;
+	__le64 tsft;
+	uint8_t flags;
+	uint8_t rate;
+	__le16 chan_freq;
+	__le16 chan_flags;
+	int8_t dbm_antsignal;
+	uint8_t pad;
+} __packed;
+
+struct wt_peer_entry {
+	bool in_use;
+	uint8_t mac[ETH_ALEN];
+};
+
+struct wt_peer_work_item {
+	struct work_struct work;
+	uint8_t mac[ETH_ALEN];
+};
+
+struct wlan_hdd_wondertap_ctx {
+	struct mutex op_lock;
+	spinlock_t lock;
+
+	struct hdd_context *hdd_ctx;
+	struct hdd_adapter *adapter;
+	struct net_device *dev;
+
+	bool active;
+	uint8_t vdev_id;
+	uint8_t mac_addr[ETH_ALEN];
+	uint8_t bssid[ETH_ALEN];
+	uint32_t freq;
+	enum wondertap_rate_bw bw;
+	struct wondertap_fixed_tx_rate_params tx_rate;
+
+	/* Async TX pipeline */
+	struct workqueue_struct *tx_wq;
+	struct sk_buff_head tx_queue;
+	struct work_struct tx_work;
+
+	/* Peer tracking (protected by op_lock for create/delete, lock for fast lookup) */
+	struct wt_peer_entry peers[WONDERTAP_MAX_PEERS];
+
+	/* TSF tracking */
+	struct completion tsf_comp;
+	bool tsf_valid;
+	uint32_t last_tsf32;
+	uint64_t last_tsf64;
+	uint64_t last_global_tsf64;
+	uint64_t last_tsf_ktime_ns;
+
+	/* RX MAC filter status tracking */
+	uint32_t last_rx_filter_status;
+	atomic_t rx_filter_events;
+
+	/* Diagnostics counters */
+	atomic64_t tx_total;
+	atomic64_t tx_mgmt;
+	atomic64_t tx_data;
+	atomic64_t tx_sent;
+	atomic64_t tx_err;
+	atomic64_t tx_drop;
+	atomic64_t tx_comp_ok;
+	atomic64_t tx_comp_no_ack;
+	atomic64_t tx_comp_discard;
+	atomic64_t tx_comp_other;
+	atomic64_t rx_mgmt_total;
+	atomic64_t rx_mgmt_awdl;
+	atomic64_t rx_mgmt_delivered;
+	atomic64_t rx_data_seen;
+	atomic64_t rx_data_awdl;
+	atomic64_t rx_data_delivered;
+	atomic64_t peers_created;
+	atomic64_t peers_deleted;
+	atomic64_t tsf_reports;
+};
+
+static struct wlan_hdd_wondertap_ctx g_wt;
+static struct wondertap_aux_dev *g_wt_aux;
+
+/* Forward declarations */
+static void wlan_hdd_wondertap_tx_worker(struct work_struct *work);
+
+static int wondertap_stats_get(char *buf, const struct kernel_param *kp)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	unsigned long flags;
+	bool active;
+	uint8_t vdev_id;
+	uint32_t freq;
+	uint8_t mac[ETH_ALEN];
+	uint8_t bssid[ETH_ALEN];
+	uint32_t tsf32;
+	uint64_t tsf64, gtsf64;
+	uint32_t rx_filt_status;
+	int i, peer_cnt = 0;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	active = wt->active;
+	vdev_id = wt->vdev_id;
+	freq = wt->freq;
+	memcpy(mac, wt->mac_addr, ETH_ALEN);
+	memcpy(bssid, wt->bssid, ETH_ALEN);
+	tsf32 = wt->last_tsf32;
+	tsf64 = wt->last_tsf64;
+	gtsf64 = wt->last_global_tsf64;
+	rx_filt_status = wt->last_rx_filter_status;
+	for (i = 0; i < WONDERTAP_MAX_PEERS; i++) {
+		if (wt->peers[i].in_use)
+			peer_cnt++;
+	}
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	return scnprintf(buf, PAGE_SIZE,
+		"active=%d vdev_id=%u freq=%u mac=%pM bssid=%pM\n"
+		"rx_filter_events=%d last_rx_filter_status=%u\n"
+		"tsf_reports=%lld last_tsf32=0x%08x last_tsf64=0x%016llx global_tsf64=0x%016llx\n"
+		"peers_active=%d peers_created=%lld peers_deleted=%lld\n"
+		"tx_total=%lld tx_mgmt=%lld tx_data=%lld tx_sent=%lld tx_err=%lld tx_drop=%lld\n"
+		"tx_comp_ok=%lld tx_comp_no_ack=%lld tx_comp_discard=%lld tx_comp_other=%lld\n"
+		"rx_mgmt_total=%lld rx_mgmt_awdl=%lld rx_mgmt_delivered=%lld\n"
+		"rx_data_seen=%lld rx_data_awdl=%lld rx_data_delivered=%lld\n",
+		active ? 1 : 0, vdev_id, freq, mac, bssid,
+		atomic_read(&wt->rx_filter_events), rx_filt_status,
+		(long long)atomic64_read(&wt->tsf_reports), tsf32, tsf64, gtsf64,
+		peer_cnt,
+		(long long)atomic64_read(&wt->peers_created),
+		(long long)atomic64_read(&wt->peers_deleted),
+		(long long)atomic64_read(&wt->tx_total),
+		(long long)atomic64_read(&wt->tx_mgmt),
+		(long long)atomic64_read(&wt->tx_data),
+		(long long)atomic64_read(&wt->tx_sent),
+		(long long)atomic64_read(&wt->tx_err),
+		(long long)atomic64_read(&wt->tx_drop),
+		(long long)atomic64_read(&wt->tx_comp_ok),
+		(long long)atomic64_read(&wt->tx_comp_no_ack),
+		(long long)atomic64_read(&wt->tx_comp_discard),
+		(long long)atomic64_read(&wt->tx_comp_other),
+		(long long)atomic64_read(&wt->rx_mgmt_total),
+		(long long)atomic64_read(&wt->rx_mgmt_awdl),
+		(long long)atomic64_read(&wt->rx_mgmt_delivered),
+		(long long)atomic64_read(&wt->rx_data_seen),
+		(long long)atomic64_read(&wt->rx_data_awdl),
+		(long long)atomic64_read(&wt->rx_data_delivered));
+}
+
+static const struct kernel_param_ops wondertap_stats_ops = {
+	.get = wondertap_stats_get,
+};
+module_param_cb(wondertap_stats, &wondertap_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(wondertap_stats, "Read-only WonderTap live state and counters");
+
+static void wlan_hdd_wondertap_reset_counters(struct wlan_hdd_wondertap_ctx *wt)
+{
+	atomic_set(&wt->rx_filter_events, 0);
+	atomic64_set(&wt->tx_total, 0);
+	atomic64_set(&wt->tx_mgmt, 0);
+	atomic64_set(&wt->tx_data, 0);
+	atomic64_set(&wt->tx_sent, 0);
+	atomic64_set(&wt->tx_err, 0);
+	atomic64_set(&wt->tx_drop, 0);
+	atomic64_set(&wt->tx_comp_ok, 0);
+	atomic64_set(&wt->tx_comp_no_ack, 0);
+	atomic64_set(&wt->tx_comp_discard, 0);
+	atomic64_set(&wt->tx_comp_other, 0);
+	atomic64_set(&wt->rx_mgmt_total, 0);
+	atomic64_set(&wt->rx_mgmt_awdl, 0);
+	atomic64_set(&wt->rx_mgmt_delivered, 0);
+	atomic64_set(&wt->rx_data_seen, 0);
+	atomic64_set(&wt->rx_data_awdl, 0);
+	atomic64_set(&wt->rx_data_delivered, 0);
+	atomic64_set(&wt->peers_created, 0);
+	atomic64_set(&wt->peers_deleted, 0);
+	atomic64_set(&wt->tsf_reports, 0);
+}
+
+bool wlan_hdd_wondertap_is_active(void)
+{
+	return READ_ONCE(g_wt.active);
+}
+
+bool wlan_hdd_wondertap_is_adapter(const struct hdd_adapter *adapter)
+{
+	return adapter && READ_ONCE(g_wt.adapter) == adapter;
+}
+
+static int wlan_hdd_wondertap_set_rx_mac_filter(struct wlan_hdd_wondertap_ctx *wt,
+						const uint8_t *mac,
+						uint32_t freq, bool set)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+	struct set_rx_mac_filter param = {0};
+	QDF_STATUS status;
+
+	if (!wma || !wma->wmi_handle || !mac || is_zero_ether_addr(mac))
+		return -EINVAL;
+
+	param.vdev_id = wt->vdev_id;
+	memcpy(param.mac, mac, ETH_ALEN);
+	param.freq = freq;
+	param.set = set;
+
+	status = wmi_unified_set_mac_addr_rx_filter(wma->wmi_handle, &param);
+	wt_dbg("set_rx_mac_filter(vdev=%u mac=%pM freq=%u set=%d) -> status=%d\n",
+	       param.vdev_id, param.mac, param.freq, param.set ? 1 : 0, status);
+	return QDF_IS_STATUS_SUCCESS(status) ? 0 : -EIO;
+}
+
+static int wlan_hdd_wondertap_start_bss(struct wlan_hdd_wondertap_ctx *wt,
+					uint32_t freq)
+{
+	struct hdd_adapter *adapter = wt->adapter;
+	mac_handle_t mac_handle;
+	struct mac_context *mac;
+	struct bss_dot11_config dot11_cfg = {0};
+	struct start_bss_config ndi_bss_cfg = {0};
+	QDF_STATUS status;
+
+	if (!adapter)
+		return -ENODEV;
+
+	mac_handle = hdd_adapter_get_mac_handle(adapter);
+	mac = MAC_CONTEXT(mac_handle);
+	if (!mac)
+		return -EINVAL;
+
+	dot11_cfg.vdev_id = adapter->deflink->vdev_id;
+	dot11_cfg.bss_op_ch_freq = freq ? freq : WONDERTAP_DEFAULT_FREQ;
+	dot11_cfg.phy_mode = eCSR_DOT11_MODE_AUTO;
+
+	sme_get_network_params(mac, &dot11_cfg);
+	ndi_bss_cfg.vdev_id = adapter->deflink->vdev_id;
+	ndi_bss_cfg.oper_ch_freq = dot11_cfg.bss_op_ch_freq;
+	ndi_bss_cfg.nwType = dot11_cfg.nw_type;
+	ndi_bss_cfg.dot11mode = dot11_cfg.dot11_mode;
+
+	if (dot11_cfg.opr_rates.numRates) {
+		memcpy(ndi_bss_cfg.operationalRateSet.rate,
+		       dot11_cfg.opr_rates.rate,
+		       dot11_cfg.opr_rates.numRates);
+		ndi_bss_cfg.operationalRateSet.numRates =
+			dot11_cfg.opr_rates.numRates;
+	}
+
+	if (dot11_cfg.ext_rates.numRates) {
+		memcpy(ndi_bss_cfg.extendedRateSet.rate,
+		       dot11_cfg.ext_rates.rate,
+		       dot11_cfg.ext_rates.numRates);
+		ndi_bss_cfg.extendedRateSet.numRates =
+			dot11_cfg.ext_rates.numRates;
+	}
+
+	status = sme_start_bss(mac_handle, adapter->deflink->vdev_id,
+			       &ndi_bss_cfg);
+	wt_dbg("sme_start_bss(vdev=%u freq=%u nwType=%d dot11mode=%d) -> status=%d\n",
+	       ndi_bss_cfg.vdev_id, ndi_bss_cfg.oper_ch_freq,
+	       ndi_bss_cfg.nwType, ndi_bss_cfg.dot11mode, status);
+	return QDF_IS_STATUS_SUCCESS(status) ? 0 : -EIO;
+}
+
+static bool wlan_hdd_wondertap_peer_exists_locked(struct wlan_hdd_wondertap_ctx *wt,
+						  const uint8_t *mac)
+{
+	int i;
+
+	for (i = 0; i < WONDERTAP_MAX_PEERS; i++) {
+		if (wt->peers[i].in_use &&
+		    ether_addr_equal(wt->peers[i].mac, mac))
+			return true;
+	}
+	return false;
+}
+
+/* Must be called with wt->op_lock held */
+static int wlan_hdd_wondertap_peer_add_locked(struct wlan_hdd_wondertap_ctx *wt,
+					      const uint8_t *mac)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
+	uint8_t peer_mac[ETH_ALEN];
+	QDF_STATUS status;
+	unsigned long flags;
+	int i, free_slot = -1;
+
+	if (!wt->active || !wma || !soc || !mac ||
+	    is_zero_ether_addr(mac) || is_multicast_ether_addr(mac))
+		return -EINVAL;
+
+	if (ether_addr_equal(mac, wt->mac_addr))
+		return 0;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	if (wlan_hdd_wondertap_peer_exists_locked(wt, mac)) {
+		spin_unlock_irqrestore(&wt->lock, flags);
+		return 0;
+	}
+	for (i = 0; i < WONDERTAP_MAX_PEERS; i++) {
+		if (!wt->peers[i].in_use) {
+			free_slot = i;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (free_slot < 0) {
+		pr_warn("peer table full (%d), cannot add %pM\n",
+			WONDERTAP_MAX_PEERS, mac);
+		return -ENOSPC;
+	}
+
+	memcpy(peer_mac, mac, ETH_ALEN);
+	if (cdp_find_peer_exist(soc, OL_TXRX_PDEV_ID, peer_mac)) {
+		wt_dbg("peer %pM already exists in CDP, skipping create\n",
+		       peer_mac);
+		return 0;
+	}
+
+	status = wma_create_peer(wma, peer_mac, NULL, WMI_PEER_TYPE_NAN_DATA,
+				 wt->vdev_id, NULL, false);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		pr_warn("wma_create_peer(%pM, vdev=%u, NAN_DATA) failed: %d\n",
+			peer_mac, wt->vdev_id, status);
+		return -EIO;
+	}
+
+	spin_lock_irqsave(&wt->lock, flags);
+	wt->peers[free_slot].in_use = true;
+	memcpy(wt->peers[free_slot].mac, peer_mac, ETH_ALEN);
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	atomic64_inc(&wt->peers_created);
+	wt_dbg("created NAN_DATA peer %pM on vdev=%u (slot=%d)\n",
+	       peer_mac, wt->vdev_id, free_slot);
+	return 0;
+}
+
+/* Must be called with wt->op_lock held */
+static int wlan_hdd_wondertap_peer_del_locked(struct wlan_hdd_wondertap_ctx *wt,
+					      const uint8_t *mac)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+	uint8_t peer_mac[ETH_ALEN];
+	unsigned long flags;
+	int i, found = -1;
+
+	if (!wma || !mac)
+		return -EINVAL;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	for (i = 0; i < WONDERTAP_MAX_PEERS; i++) {
+		if (wt->peers[i].in_use &&
+		    ether_addr_equal(wt->peers[i].mac, mac)) {
+			wt->peers[i].in_use = false;
+			found = i;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (found < 0)
+		return 0;
+
+	memcpy(peer_mac, mac, ETH_ALEN);
+	wma_remove_peer(wma, peer_mac, wt->vdev_id, false);
+	atomic64_inc(&wt->peers_deleted);
+	wt_dbg("removed NAN_DATA peer %pM on vdev=%u\n", peer_mac, wt->vdev_id);
+	return 0;
+}
+
+/* Must be called with wt->op_lock held */
+static void wlan_hdd_wondertap_peers_flush_locked(struct wlan_hdd_wondertap_ctx *wt)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+	uint8_t macs[WONDERTAP_MAX_PEERS][ETH_ALEN];
+	bool valid[WONDERTAP_MAX_PEERS] = {0};
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	for (i = 0; i < WONDERTAP_MAX_PEERS; i++) {
+		if (wt->peers[i].in_use) {
+			memcpy(macs[i], wt->peers[i].mac, ETH_ALEN);
+			valid[i] = true;
+			wt->peers[i].in_use = false;
+		}
+	}
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (!wma)
+		return;
+
+	for (i = 0; i < WONDERTAP_MAX_PEERS; i++) {
+		if (valid[i]) {
+			wma_remove_peer(wma, macs[i], wt->vdev_id, false);
+			atomic64_inc(&wt->peers_deleted);
+		}
+	}
+}
+
+static void wlan_hdd_wondertap_auto_peer_worker(struct work_struct *work)
+{
+	struct wt_peer_work_item *item =
+		container_of(work, struct wt_peer_work_item, work);
+
+	mutex_lock(&g_wt.op_lock);
+	if (g_wt.active)
+		wlan_hdd_wondertap_peer_add_locked(&g_wt, item->mac);
+	mutex_unlock(&g_wt.op_lock);
+	kfree(item);
+}
+
+static void wlan_hdd_wondertap_maybe_learn_peer(struct wlan_hdd_wondertap_ctx *wt,
+						const uint8_t *mac)
+{
+	struct wt_peer_work_item *item;
+	unsigned long flags;
+	bool exists;
+
+	if (!wondertap_auto_peer || !wt->tx_wq || !mac ||
+	    is_zero_ether_addr(mac) || is_multicast_ether_addr(mac))
+		return;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	exists = !wt->active || ether_addr_equal(mac, wt->mac_addr) ||
+		 wlan_hdd_wondertap_peer_exists_locked(wt, mac);
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (exists)
+		return;
+
+	item = kzalloc(sizeof(*item), GFP_ATOMIC);
+	if (!item)
+		return;
+
+	INIT_WORK(&item->work, wlan_hdd_wondertap_auto_peer_worker);
+	memcpy(item->mac, mac, ETH_ALEN);
+	queue_work(wt->tx_wq, &item->work);
+}
+
+/* ---- RX delivery helper (prepends 24-byte aligned Radiotap header) ---- */
+static void wlan_hdd_wondertap_deliver_rx(struct wlan_hdd_wondertap_ctx *wt,
+					  const uint8_t *frame, uint32_t len,
+					  uint32_t chan_freq, int8_t rssi_dbm,
+					  uint64_t tsf_us)
+{
+	struct net_device *dev;
+	struct sk_buff *skb;
+	struct wt_radiotap_hdr *rt;
+	unsigned long flags;
+	uint32_t freq;
+	uint16_t chan_flags;
+
+	if (!frame || len < 24)
+		return;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	if (!wt->active || !wt->dev) {
+		spin_unlock_irqrestore(&wt->lock, flags);
+		return;
+	}
+	dev = wt->dev;
+	freq = chan_freq ? chan_freq : wt->freq;
+	dev_hold(dev);
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	skb = dev_alloc_skb(sizeof(*rt) + len);
+	if (!skb) {
+		dev_put(dev);
+		return;
+	}
+
+	rt = skb_put_zero(skb, sizeof(*rt));
+	rt->hdr.it_version = PKTHDR_RADIOTAP_VERSION;
+	rt->hdr.it_pad = 0;
+	rt->hdr.it_len = cpu_to_le16(sizeof(*rt));
+	rt->hdr.it_present = cpu_to_le32(BIT(IEEE80211_RADIOTAP_TSFT) |
+					 BIT(IEEE80211_RADIOTAP_FLAGS) |
+					 BIT(IEEE80211_RADIOTAP_RATE) |
+					 BIT(IEEE80211_RADIOTAP_CHANNEL) |
+					 BIT(IEEE80211_RADIOTAP_DBM_ANTSIGNAL));
+	rt->tsft = cpu_to_le64(tsf_us);
+	rt->flags = 0;
+	rt->rate = 12; /* 6 Mbps in 500 kbps units */
+	rt->chan_freq = cpu_to_le16((uint16_t)freq);
+	chan_flags = (freq >= 5000) ?
+		     (IEEE80211_CHAN_OFDM | IEEE80211_CHAN_5GHZ) :
+		     (IEEE80211_CHAN_OFDM | IEEE80211_CHAN_2GHZ);
+	rt->chan_flags = cpu_to_le16(chan_flags);
+	rt->dbm_antsignal = rssi_dbm;
+
+	skb_put_data(skb, frame, len);
+
+	skb->dev = dev;
+	skb_reset_mac_header(skb);
+	skb->pkt_type = PACKET_OTHERHOST;
+	skb->protocol = htons(ETH_P_802_2);
+
+	netif_rx(skb);
+	dev_put(dev);
+}
+
+/* ---- Hooked from wma_mgmt_rx_process() ---- */
+void wlan_hdd_wondertap_rx_mgmt(const uint8_t *frame, uint32_t frame_len,
+				uint32_t chan_freq, int32_t rssi,
+				uint32_t snr, uint32_t tsf_l32)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	const struct ieee80211_hdr_3addr *hdr;
+	unsigned long flags;
+	bool match = false;
+	bool is_awdl_action = false;
+	uint8_t bssid[ETH_ALEN];
+	uint8_t my_mac[ETH_ALEN];
+	uint64_t tsf64;
+	int8_t rssi_dbm;
+
+	if (likely(!READ_ONCE(wt->active)))
+		return;
+
+	if (!frame || frame_len < sizeof(*hdr))
+		return;
+
+	atomic64_inc(&wt->rx_mgmt_total);
+
+	hdr = (const struct ieee80211_hdr_3addr *)frame;
+	if (!ieee80211_is_action(hdr->frame_control))
+		return;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	if (!wt->active) {
+		spin_unlock_irqrestore(&wt->lock, flags);
+		return;
+	}
+	memcpy(bssid, wt->bssid, ETH_ALEN);
+	memcpy(my_mac, wt->mac_addr, ETH_ALEN);
+	tsf64 = (wt->last_tsf64 & 0xffffffff00000000ULL) | (uint64_t)tsf_l32;
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	/* Match Apple AWDL vendor action body: category=0x7f, OUI=00:17:f2, type=0x08 */
+	if (frame_len >= sizeof(*hdr) + 5) {
+		const uint8_t *body = frame + sizeof(*hdr);
+
+		if (body[0] == 0x7f && body[1] == 0x00 && body[2] == 0x17 &&
+		    body[3] == 0xf2 && body[4] == 0x08)
+			is_awdl_action = true;
+	}
+
+	if (is_awdl_action ||
+	    ether_addr_equal(hdr->addr3, bssid) ||
+	    ether_addr_equal(hdr->addr3, apple_awdl_bssid) ||
+	    ether_addr_equal(hdr->addr1, my_mac))
+		match = true;
+
+	if (!match)
+		return;
+
+	atomic64_inc(&wt->rx_mgmt_awdl);
+
+	/* Update cached HW TSF from received frame */
+	if (tsf_l32) {
+		spin_lock_irqsave(&wt->lock, flags);
+		wt->last_tsf32 = tsf_l32;
+		wt->last_tsf64 = (wt->last_tsf64 & 0xffffffff00000000ULL) |
+				 (uint64_t)tsf_l32;
+		wt->last_tsf_ktime_ns = ktime_get_boottime_ns();
+		wt->tsf_valid = true;
+		tsf64 = wt->last_tsf64;
+		spin_unlock_irqrestore(&wt->lock, flags);
+	}
+
+	if (rssi < 0 && rssi >= -120)
+		rssi_dbm = (int8_t)rssi;
+	else
+		rssi_dbm = (int8_t)clamp_t(int32_t,
+					   (int32_t)snr + WONDERTAP_NOISE_FLOOR_DBM,
+					   -100, -10);
+
+	wlan_hdd_wondertap_maybe_learn_peer(wt, hdr->addr2);
+	wlan_hdd_wondertap_deliver_rx(wt, frame, frame_len, chan_freq,
+				      rssi_dbm, tsf64);
+	atomic64_inc(&wt->rx_mgmt_delivered);
+}
+
+/* ---- Hooked from ol_rx_in_order_indication_handler() ---- */
+bool wlan_hdd_wondertap_rx_data_msdu(uint8_t vdev_id,
+				     const uint8_t *data, uint32_t len,
+				     const struct wlan_hdd_wondertap_rx_meta *meta)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	unsigned long flags;
+	uint8_t wt_vdev_id;
+	uint8_t my_mac[ETH_ALEN];
+	uint8_t bssid[ETH_ALEN];
+	uint32_t freq;
+	uint64_t tsf64;
+	bool vdev_match, is_apple_llc = false, dst_match = false;
+
+	if (likely(!READ_ONCE(wt->active)))
+		return false;
+
+	if (!data || !meta)
+		return false;
+
+	atomic64_inc(&wt->rx_data_seen);
+
+	spin_lock_irqsave(&wt->lock, flags);
+	if (!wt->active) {
+		spin_unlock_irqrestore(&wt->lock, flags);
+		return false;
+	}
+	wt_vdev_id = wt->vdev_id;
+	memcpy(my_mac, wt->mac_addr, ETH_ALEN);
+	memcpy(bssid, wt->bssid, ETH_ALEN);
+	freq = wt->freq;
+	if (meta->tsf) {
+		wt->last_tsf32 = meta->tsf;
+		wt->last_tsf64 = (wt->last_tsf64 & 0xffffffff00000000ULL) |
+				 (uint64_t)meta->tsf;
+		wt->last_tsf_ktime_ns = ktime_get_boottime_ns();
+		wt->tsf_valid = true;
+	}
+	tsf64 = meta->tsf ?
+		((wt->last_tsf64 & 0xffffffff00000000ULL) | (uint64_t)meta->tsf) :
+		wt->last_tsf64;
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	vdev_match = (vdev_id == wt_vdev_id);
+
+	/* Case A: RAW 802.11 frame (decap_format == 0) */
+	if (meta->decap_format == 0) {
+		const struct ieee80211_hdr_3addr *hdr;
+
+		if (len < sizeof(*hdr))
+			return false;
+		hdr = (const struct ieee80211_hdr_3addr *)data;
+		if (!vdev_match &&
+		    !ether_addr_equal(hdr->addr1, my_mac) &&
+		    !ether_addr_equal(hdr->addr3, bssid) &&
+		    !ether_addr_equal(hdr->addr3, apple_awdl_bssid))
+			return false;
+
+		atomic64_inc(&wt->rx_data_awdl);
+		wlan_hdd_wondertap_deliver_rx(wt, data, len, freq,
+					      meta->rssi_dbm, tsf64);
+		atomic64_inc(&wt->rx_data_delivered);
+		return true;
+	}
+
+	/* Case B: 802.3 / Ethernet decap (standard WCN3990 Helium RX) */
+	if (len < ETH_HLEN)
+		return false;
+
+	dst_match = ether_addr_equal(data, my_mac);
+	if (len >= ETH_HLEN + sizeof(apple_awdl_llc_snap) &&
+	    memcmp(data + ETH_HLEN, apple_awdl_llc_snap,
+		   sizeof(apple_awdl_llc_snap)) == 0)
+		is_apple_llc = true;
+
+	if (!vdev_match && !dst_match && !is_apple_llc)
+		return false;
+
+	/* Reconstruct 802.11 IBSS/AWDL QoS Data frame (ToDS=0, FromDS=0) */
+	{
+		uint16_t etype = ((uint16_t)data[12] << 8) | data[13];
+		bool add_rfc1042 = (etype >= ETH_P_802_3_MIN);
+		uint32_t hdr_len = sizeof(struct ieee80211_hdr_3addr) +
+				   (meta->non_qos ? 0 : 2);
+		uint32_t llc_len = add_rfc1042 ? 8 : 0;
+		uint32_t payload_len = len - ETH_HLEN;
+		uint32_t total_len = hdr_len + llc_len + payload_len;
+		uint8_t *frame_buf;
+		struct ieee80211_hdr_3addr *wh;
+		uint16_t fc = IEEE80211_FTYPE_DATA;
+		uint16_t seq_ctrl;
+
+		frame_buf = kmalloc(total_len, GFP_ATOMIC);
+		if (!frame_buf)
+			return vdev_match;
+
+		if (!meta->non_qos)
+			fc |= IEEE80211_STYPE_QOS_DATA;
+		if (meta->retry)
+			fc |= IEEE80211_FCTL_RETRY;
+		if (meta->fragment)
+			fc |= IEEE80211_FCTL_MOREFRAGS;
+		if (meta->power_mgmt)
+			fc |= IEEE80211_FCTL_PM;
+		if (meta->more_data)
+			fc |= IEEE80211_FCTL_MOREDATA;
+		if (meta->order)
+			fc |= IEEE80211_FCTL_ORDER;
+
+		wh = (struct ieee80211_hdr_3addr *)frame_buf;
+		wh->frame_control = cpu_to_le16(fc);
+		wh->duration_id = 0;
+		memcpy(wh->addr1, data, ETH_ALEN);            /* DA */
+		memcpy(wh->addr2, data + ETH_ALEN, ETH_ALEN); /* SA */
+		memcpy(wh->addr3, is_zero_ether_addr(bssid) ?
+		       apple_awdl_bssid : bssid, ETH_ALEN);   /* BSSID */
+		seq_ctrl = (meta->seq_num << 4) & IEEE80211_SCTL_SEQ;
+		wh->seq_ctrl = cpu_to_le16(seq_ctrl);
+
+		if (!meta->non_qos) {
+			__le16 qos = cpu_to_le16(meta->tid & 0x0f);
+
+			memcpy(frame_buf + sizeof(*wh), &qos, sizeof(qos));
+		}
+
+		if (add_rfc1042) {
+			uint8_t *llc = frame_buf + hdr_len;
+
+			memcpy(llc, rfc1042_llc_prefix, 6);
+			llc[6] = data[12];
+			llc[7] = data[13];
+		}
+
+		memcpy(frame_buf + hdr_len + llc_len,
+		       data + ETH_HLEN, payload_len);
+
+		atomic64_inc(&wt->rx_data_awdl);
+		wlan_hdd_wondertap_deliver_rx(wt, frame_buf, total_len, freq,
+					      meta->rssi_dbm, tsf64);
+		atomic64_inc(&wt->rx_data_delivered);
+		kfree(frame_buf);
+	}
+
+	return true;
+}
+
+/* ---- TX path: wondertap0 -> tx_queue -> tx_wq -> WMI_MGMT_TX_SEND_CMDID ---- */
+static QDF_STATUS
+wlan_hdd_wondertap_tx_ota_comp_cb(void *context, qdf_nbuf_t buf,
+				  uint32_t status, void *tx_compl_params)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+
+	switch (status) {
+	case WMI_MGMT_TX_COMP_TYPE_COMPLETE_OK:
+		atomic64_inc(&wt->tx_comp_ok);
+		break;
+	case WMI_MGMT_TX_COMP_TYPE_COMPLETE_NO_ACK:
+		atomic64_inc(&wt->tx_comp_no_ack);
+		break;
+	case WMI_MGMT_TX_COMP_TYPE_DISCARD:
+		atomic64_inc(&wt->tx_comp_discard);
+		break;
+	default:
+		atomic64_inc(&wt->tx_comp_other);
+		break;
+	}
+
+	if (wondertap_debug && status != WMI_MGMT_TX_COMP_TYPE_COMPLETE_OK) {
+		static atomic_t log_lim = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&log_lim) <= 32)
+			pr_info("tx ota comp status=%u (len=%u)\n",
+				status, buf ? qdf_nbuf_len(buf) : 0);
+	}
+
+	if (buf)
+		qdf_nbuf_free(buf);
+
+	return QDF_STATUS_SUCCESS;
+}
+
+static void wlan_hdd_wondertap_send_one(struct wlan_hdd_wondertap_ctx *wt,
+					struct sk_buff *skb)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+	struct ieee80211_radiotap_header *rt;
+	struct ieee80211_hdr_3addr *hdr;
+	struct wmi_mgmt_params mgmt_param = {0};
+	struct wlan_objmgr_peer *peer = NULL;
+	qdf_nbuf_t nbuf;
+	uint16_t rt_len;
+	uint32_t frame_len;
+	uint8_t *frame_ptr;
+	uint8_t pdev_id;
+	uint8_t vdev_id;
+	uint32_t freq;
+	uint8_t my_mac[ETH_ALEN];
+	unsigned long flags;
+	bool is_data;
+	QDF_STATUS status;
+
+	if (!wma || !wma->psoc || !wma->pdev) {
+		atomic64_inc(&wt->tx_err);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+
+	/* Strip radiotap header prepended by wonder_tx() */
+	if (skb->len < sizeof(*rt)) {
+		atomic64_inc(&wt->tx_drop);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+
+	rt = (struct ieee80211_radiotap_header *)skb->data;
+	rt_len = le16_to_cpu(rt->it_len);
+	if (rt_len < sizeof(*rt) || skb->len < rt_len + 24) {
+		atomic64_inc(&wt->tx_drop);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+
+	frame_ptr = skb->data + rt_len;
+	frame_len = skb->len - rt_len;
+	hdr = (struct ieee80211_hdr_3addr *)frame_ptr;
+	is_data = ieee80211_is_data(hdr->frame_control);
+
+	if (is_data)
+		atomic64_inc(&wt->tx_data);
+	else
+		atomic64_inc(&wt->tx_mgmt);
+
+	spin_lock_irqsave(&wt->lock, flags);
+	if (!wt->active) {
+		spin_unlock_irqrestore(&wt->lock, flags);
+		atomic64_inc(&wt->tx_drop);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	vdev_id = wt->vdev_id;
+	freq = wt->freq;
+	memcpy(my_mac, wt->mac_addr, ETH_ALEN);
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	/* Allocate a clean qdf_nbuf for DMA mapping in send_mgmt_cmd_tlv() */
+	nbuf = qdf_nbuf_alloc(NULL, roundup(frame_len, 4), 0, 4, false);
+	if (!nbuf) {
+		atomic64_inc(&wt->tx_err);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	qdf_nbuf_put_tail(nbuf, frame_len);
+	memcpy(qdf_nbuf_data(nbuf), frame_ptr, frame_len);
+	dev_kfree_skb_any(skb);
+
+	pdev_id = wlan_objmgr_pdev_get_pdev_id(wma->pdev);
+	/* Look up target peer by DA, falling back to SA (self-peer) or wt->mac_addr */
+	peer = wlan_objmgr_get_peer(wma->psoc, pdev_id,
+				    ((struct ieee80211_hdr_3addr *)qdf_nbuf_data(nbuf))->addr1,
+				    WLAN_MGMT_NB_ID);
+	if (!peer)
+		peer = wlan_objmgr_get_peer(wma->psoc, pdev_id,
+					    ((struct ieee80211_hdr_3addr *)qdf_nbuf_data(nbuf))->addr2,
+					    WLAN_MGMT_NB_ID);
+	if (!peer)
+		peer = wlan_objmgr_get_peer(wma->psoc, pdev_id,
+					    my_mac, WLAN_MGMT_NB_ID);
+	if (!peer) {
+		atomic64_inc(&wt->tx_err);
+		qdf_nbuf_free(nbuf);
+		return;
+	}
+
+	mgmt_param.tx_frame = nbuf;
+	mgmt_param.frm_len = (uint16_t)frame_len;
+	mgmt_param.vdev_id = vdev_id;
+	mgmt_param.pdata = qdf_nbuf_data(nbuf);
+	mgmt_param.chanfreq = (uint16_t)freq;
+	mgmt_param.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
+	mgmt_param.use_6mbps = 1;
+	mgmt_param.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+
+	if (wondertap_tx_params_valid) {
+		mgmt_param.tx_params_valid = true;
+		mgmt_param.tx_param.preamble_type = (1 << WMI_RATE_PREAMBLE_OFDM);
+		mgmt_param.tx_param.mcs_mask = (1 << (WMI_MAX_OFDM_TX_RATE_6M + 4));
+		mgmt_param.tx_param.nss_mask = (1 << 0);
+		mgmt_param.tx_param.frame_type = is_data ?
+			(wondertap_data_frame_type ? WONDERTAP_TX_SEND_DATA_TYPE :
+						     WONDERTAP_TX_SEND_MGMT_TYPE) :
+			WONDERTAP_TX_SEND_MGMT_TYPE;
+		if (wondertap_retry_limit > 0 && wondertap_retry_limit <= 15)
+			mgmt_param.tx_param.retry_limit = wondertap_retry_limit;
+	}
+
+	status = wlan_mgmt_txrx_mgmt_frame_tx(peer, wt, nbuf, NULL,
+					      wlan_hdd_wondertap_tx_ota_comp_cb,
+					      WLAN_UMAC_COMP_MLME,
+					      &mgmt_param);
+	wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
+
+	if (QDF_IS_STATUS_ERROR(status)) {
+		atomic64_inc(&wt->tx_err);
+		qdf_nbuf_free(nbuf);
+		return;
+	}
+
+	atomic64_inc(&wt->tx_sent);
+}
+
+static void wlan_hdd_wondertap_tx_worker(struct work_struct *work)
+{
+	struct wlan_hdd_wondertap_ctx *wt =
+		container_of(work, struct wlan_hdd_wondertap_ctx, tx_work);
+	struct sk_buff *skb;
+
+	while ((skb = skb_dequeue(&wt->tx_queue)) != NULL)
+		wlan_hdd_wondertap_send_one(wt, skb);
+}
+
+netdev_tx_t wlan_hdd_wondertap_tx(struct sk_buff *skb,
+				  struct net_device *net_dev)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+
+	atomic64_inc(&wt->tx_total);
+
+	if (unlikely(!READ_ONCE(wt->active) || !wt->tx_wq)) {
+		atomic64_inc(&wt->tx_drop);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	if (unlikely(skb_queue_len(&wt->tx_queue) >= WONDERTAP_TX_QUEUE_MAX)) {
+		atomic64_inc(&wt->tx_drop);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	skb_queue_tail(&wt->tx_queue, skb);
+	queue_work(wt->tx_wq, &wt->tx_work);
+	return NETDEV_TX_OK;
+}
+
+/* ---- Callbacks from target_if_p2p / wma_features ---- */
+void wlan_hdd_wondertap_rx_filter_status_cb(uint32_t vdev_id, uint32_t status)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	unsigned long flags;
+	bool match;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	match = (wt->active || wt->adapter) && (wt->vdev_id == vdev_id);
+	if (match)
+		wt->last_rx_filter_status = status;
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (match) {
+		atomic_inc(&wt->rx_filter_events);
+		pr_info("RX MAC filter event: vdev=%u status=%u\n",
+			vdev_id, status);
+	}
+}
+
+void wlan_hdd_wondertap_tsf_report_cb(uint32_t vdev_id,
+				      uint32_t tsf_low, uint32_t tsf_high,
+				      uint32_t global_tsf_low,
+				      uint32_t global_tsf_high)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	unsigned long flags;
+	uint64_t tsf64 = ((uint64_t)tsf_high << 32) | tsf_low;
+	uint64_t gtsf64 = ((uint64_t)global_tsf_high << 32) | global_tsf_low;
+	bool match;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	match = (wt->active || wt->adapter) && (wt->vdev_id == vdev_id);
+	if (match) {
+		wt->last_tsf32 = tsf_low;
+		wt->last_tsf64 = tsf64;
+		wt->last_global_tsf64 = gtsf64;
+		wt->last_tsf_ktime_ns = ktime_get_boottime_ns();
+		wt->tsf_valid = true;
+	}
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (match) {
+		atomic64_inc(&wt->tsf_reports);
+		complete(&wt->tsf_comp);
+		wt_dbg("TSF report: vdev=%u tsf=0x%016llx global_tsf=0x%016llx\n",
+		       vdev_id, tsf64, gtsf64);
+	}
+}
+
+/* ---- struct wondertap_ops implementation ---- */
+
+static int wlan_hdd_wondertap_op_get_capabilities(void *handle,
+						  struct wondertap_capability *cap)
+{
+	if (!cap)
+		return -EINVAL;
+
+	memset(cap, 0, sizeof(*cap));
+	cap->version = 0;
+	cap->bits.sta_coexist = 1;
+	cap->bits.dynamic_freq = 1;
+	cap->bits.dynamic_fixed_tx_rate = 1;
+	cap->bits.frame_type_filter = 1;
+	cap->bits.channel_hopping = 0;
+	cap->bits.nss = 0; /* NSS - 1 => 1 spatial stream */
+	cap->maximum_channel_switch_time_us = 10000;
+	return 0;
+}
+
+static int wlan_hdd_wondertap_op_init(void **handle,
+				      const struct wondertap_init_params *params)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	struct hdd_context *hdd_ctx;
+	struct hdd_adapter *adapter;
+	struct hdd_adapter_create_param create_params = {0};
+	tp_wma_handle wma;
+	uint8_t mac_copy[ETH_ALEN];
+	uint32_t freq;
+	bool rtnl_held;
+	unsigned long flags;
+	int ret;
+
+	if (!handle || !params)
+		return -EINVAL;
+
+	mutex_lock(&wt->op_lock);
+
+	if (wt->active || wt->adapter) {
+		pr_warn("init called while already active\n");
+		mutex_unlock(&wt->op_lock);
+		return -EBUSY;
+	}
+
+	hdd_ctx = wt->hdd_ctx;
+	if (!hdd_ctx || wlan_hdd_validate_context(hdd_ctx)) {
+		pr_err("HDD context not ready\n");
+		mutex_unlock(&wt->op_lock);
+		return -ENODEV;
+	}
+
+	ret = hdd_trigger_psoc_idle_restart(hdd_ctx);
+	if (ret) {
+		pr_err("hdd_trigger_psoc_idle_restart failed: %d\n", ret);
+		mutex_unlock(&wt->op_lock);
+		return ret;
+	}
+
+	wlan_hdd_wondertap_reset_counters(wt);
+	reinit_completion(&wt->tsf_comp);
+	wt->tsf_valid = false;
+	wt->last_tsf32 = 0;
+	wt->last_tsf64 = 0;
+	wt->last_global_tsf64 = 0;
+	wt->last_rx_filter_status = 0;
+	memset(wt->peers, 0, sizeof(wt->peers));
+
+	freq = params->channel.freq ? params->channel.freq : WONDERTAP_DEFAULT_FREQ;
+	memcpy(mac_copy, params->mac_addr, ETH_ALEN);
+	if (is_zero_ether_addr(mac_copy) || is_multicast_ether_addr(mac_copy))
+		eth_random_addr(mac_copy);
+
+	rtnl_held = rtnl_is_locked();
+	wt_dbg("init: freq=%u bw=%u mac=%pM bssid=%pM rtnl_held=%d\n",
+	       freq, params->channel.bandwidth, mac_copy, params->bssid,
+	       rtnl_held ? 1 : 0);
+
+	create_params.is_add_virtual_iface = false;
+	adapter = hdd_open_adapter(hdd_ctx, QDF_NDI_MODE, WONDERTAP_IFACE_NAME,
+				   mac_copy, NET_NAME_UNKNOWN, rtnl_held,
+				   &create_params);
+	if (!adapter) {
+		pr_err("hdd_open_adapter(%s, NDI) failed\n", WONDERTAP_IFACE_NAME);
+		mutex_unlock(&wt->op_lock);
+		return -ENOMEM;
+	}
+
+	ret = hdd_init_nan_data_mode(adapter);
+	if (ret) {
+		pr_err("hdd_init_nan_data_mode failed: %d\n", ret);
+		hdd_close_adapter(hdd_ctx, adapter, rtnl_held);
+		mutex_unlock(&wt->op_lock);
+		return ret;
+	}
+
+	spin_lock_irqsave(&wt->lock, flags);
+	wt->adapter = adapter;
+	wt->dev = adapter->dev;
+	wt->vdev_id = adapter->deflink->vdev_id;
+	memcpy(wt->mac_addr, mac_copy, ETH_ALEN);
+	memcpy(wt->bssid, is_zero_ether_addr(params->bssid) ?
+	       apple_awdl_bssid : params->bssid, ETH_ALEN);
+	wt->freq = freq;
+	wt->bw = params->channel.bandwidth;
+	wt->tx_rate = params->tx_rate;
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	ret = wlan_hdd_wondertap_start_bss(wt, freq);
+	if (ret) {
+		pr_err("wlan_hdd_wondertap_start_bss(freq=%u) failed: %d\n",
+		       freq, ret);
+		goto err_cleanup;
+	}
+
+	if (!rtnl_held)
+		rtnl_lock();
+	ret = dev_open(adapter->dev, NULL);
+	if (!rtnl_held)
+		rtnl_unlock();
+	if (ret) {
+		pr_err("dev_open(%s) failed: %d\n", WONDERTAP_IFACE_NAME, ret);
+		goto err_cleanup;
+	}
+
+	/* Program HW RX MAC filters for own MAC (SIFS ACKs) and AWDL BSSID */
+	wlan_hdd_wondertap_set_rx_mac_filter(wt, wt->mac_addr, freq, true);
+	if (!ether_addr_equal(wt->bssid, wt->mac_addr))
+		wlan_hdd_wondertap_set_rx_mac_filter(wt, wt->bssid, freq, true);
+
+	/* Best-effort WMI capture / promiscuous hints */
+	if (wondertap_pktcap_mode > 0) {
+		ret = wma_cli_set_command(wt->vdev_id,
+					  wmi_vdev_param_packet_capture_mode,
+					  wondertap_pktcap_mode, VDEV_CMD);
+		wt_dbg("wmi_vdev_param_packet_capture_mode(%d) -> ret=%d\n",
+		       wondertap_pktcap_mode, ret);
+	}
+	if (wondertap_promisc_mode > 0) {
+		ret = wma_cli_set_command(wt->vdev_id,
+					  wmi_pdev_param_set_promisc_mode_cmdid,
+					  1, PDEV_CMD);
+		wt_dbg("wmi_pdev_param_set_promisc_mode_cmdid(1) -> ret=%d\n",
+		       ret);
+	}
+
+	/* Trigger initial HW TSF capture */
+	wma = cds_get_context(QDF_MODULE_ID_WMA);
+	if (wma)
+		wma_capture_tsf(wma, wt->vdev_id);
+
+	spin_lock_irqsave(&wt->lock, flags);
+	WRITE_ONCE(wt->active, true);
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	*handle = wt;
+	pr_info("initialized %s (vdev=%u freq=%u mac=%pM bssid=%pM)\n",
+		WONDERTAP_IFACE_NAME, wt->vdev_id, wt->freq,
+		wt->mac_addr, wt->bssid);
+
+	mutex_unlock(&wt->op_lock);
+	return 0;
+
+err_cleanup:
+	spin_lock_irqsave(&wt->lock, flags);
+	WRITE_ONCE(wt->active, false);
+	wt->dev = NULL;
+	wt->adapter = NULL;
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	hdd_stop_adapter(hdd_ctx, adapter);
+	hdd_deinit_adapter(hdd_ctx, adapter, rtnl_held);
+	hdd_close_adapter(hdd_ctx, adapter, rtnl_held);
+
+	mutex_unlock(&wt->op_lock);
+	return ret;
+}
+
+static void wlan_hdd_wondertap_op_deinit(void *handle,
+					 const struct wondertap_deinit_params *params)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	struct hdd_context *hdd_ctx;
+	struct hdd_adapter *adapter;
+	bool rtnl_held;
+	unsigned long flags;
+	uint8_t vdev_id;
+	uint32_t freq;
+	uint8_t mac[ETH_ALEN];
+	uint8_t bssid[ETH_ALEN];
+
+	mutex_lock(&wt->op_lock);
+
+	adapter = wt->adapter;
+	hdd_ctx = wt->hdd_ctx;
+	if (!adapter) {
+		mutex_unlock(&wt->op_lock);
+		return;
+	}
+
+	spin_lock_irqsave(&wt->lock, flags);
+	WRITE_ONCE(wt->active, false);
+	wt->dev = NULL;
+	vdev_id = wt->vdev_id;
+	freq = wt->freq;
+	memcpy(mac, wt->mac_addr, ETH_ALEN);
+	memcpy(bssid, wt->bssid, ETH_ALEN);
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	skb_queue_purge(&wt->tx_queue);
+	if (wt->tx_wq)
+		flush_workqueue(wt->tx_wq);
+
+	if (wondertap_pktcap_mode > 0)
+		wma_cli_set_command(vdev_id,
+				    wmi_vdev_param_packet_capture_mode,
+				    0, VDEV_CMD);
+	if (wondertap_promisc_mode > 0)
+		wma_cli_set_command(vdev_id,
+				    wmi_pdev_param_set_promisc_mode_cmdid,
+				    0, PDEV_CMD);
+
+	wlan_hdd_wondertap_set_rx_mac_filter(wt, mac, freq, false);
+	if (!ether_addr_equal(bssid, mac))
+		wlan_hdd_wondertap_set_rx_mac_filter(wt, bssid, freq, false);
+
+	wlan_hdd_wondertap_peers_flush_locked(wt);
+
+	spin_lock_irqsave(&wt->lock, flags);
+	wt->adapter = NULL;
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (hdd_ctx) {
+		rtnl_held = rtnl_is_locked();
+		hdd_stop_adapter(hdd_ctx, adapter);
+		hdd_deinit_adapter(hdd_ctx, adapter, rtnl_held);
+		hdd_close_adapter(hdd_ctx, adapter, rtnl_held);
+	}
+
+	pr_info("deinitialized %s (vdev=%u)\n", WONDERTAP_IFACE_NAME, vdev_id);
+	mutex_unlock(&wt->op_lock);
+}
+
+static int wlan_hdd_wondertap_op_set_freq(void *handle,
+					  const struct wondertap_set_freq_params *params)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	uint32_t old_freq, new_freq;
+	unsigned long flags;
+
+	if (!params || !params->freq)
+		return -EINVAL;
+
+	mutex_lock(&wt->op_lock);
+	spin_lock_irqsave(&wt->lock, flags);
+	old_freq = wt->freq;
+	new_freq = params->freq;
+	wt->freq = new_freq;
+	wt->bw = params->bandwidth;
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (wt->active && new_freq != old_freq) {
+		wt_dbg("set_freq: %u -> %u MHz (bw=%u)\n",
+		       old_freq, new_freq, params->bandwidth);
+		wlan_hdd_wondertap_set_rx_mac_filter(wt, wt->mac_addr,
+						     old_freq, false);
+		wlan_hdd_wondertap_set_rx_mac_filter(wt, wt->mac_addr,
+						     new_freq, true);
+		if (!ether_addr_equal(wt->bssid, wt->mac_addr)) {
+			wlan_hdd_wondertap_set_rx_mac_filter(wt, wt->bssid,
+							     old_freq, false);
+			wlan_hdd_wondertap_set_rx_mac_filter(wt, wt->bssid,
+							     new_freq, true);
+		}
+	}
+	mutex_unlock(&wt->op_lock);
+	return 0;
+}
+
+static int wlan_hdd_wondertap_op_set_filter(void *handle,
+					    enum wondertap_filter_type filter_type,
+					    const void *params)
+{
+	wt_dbg("set_filter(type=%d)\n", filter_type);
+	return 0;
+}
+
+static int wlan_hdd_wondertap_op_set_fixed_tx_rate(
+	void *handle, const struct wondertap_fixed_tx_rate_params *params)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	unsigned long flags;
+
+	if (!params)
+		return -EINVAL;
+
+	spin_lock_irqsave(&wt->lock, flags);
+	wt->tx_rate = *params;
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	wt_dbg("set_fixed_tx_rate: pre=%u bw=%u gi=%u nss=%u mcs=%u\n",
+	       params->preamble, params->bw, params->gi,
+	       params->nss, params->mcs);
+	return 0;
+}
+
+static int wlan_hdd_wondertap_op_set_tx_rate_mask(
+	void *handle, const struct wondertap_tx_rate_mask_params *params)
+{
+	if (!params)
+		return -EINVAL;
+
+	wt_dbg("set_tx_rate_mask: max_pre=%u max_bw=%u max_nss=%u max_mcs=%u\n",
+	       params->max_preamble, params->max_bw,
+	       params->max_nss, params->max_mcs);
+	return 0;
+}
+
+static int wlan_hdd_wondertap_op_get_mac_tsf(void *handle, uint32_t *mac_tsf)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+	unsigned long flags;
+	uint64_t now_ns, delta_us;
+	uint32_t tsf32 = 0;
+	bool valid;
+
+	if (!mac_tsf)
+		return -EINVAL;
+
+	if (wt->active && wma) {
+		reinit_completion(&wt->tsf_comp);
+		if (QDF_IS_STATUS_SUCCESS(wma_capture_tsf(wma, wt->vdev_id)))
+			wait_for_completion_timeout(&wt->tsf_comp,
+						    msecs_to_jiffies(WONDERTAP_TSF_TIMEOUT_MS));
+	}
+
+	now_ns = ktime_get_boottime_ns();
+	spin_lock_irqsave(&wt->lock, flags);
+	valid = wt->tsf_valid;
+	if (valid) {
+		delta_us = (now_ns > wt->last_tsf_ktime_ns) ?
+			   div_u64(now_ns - wt->last_tsf_ktime_ns, 1000) : 0;
+		tsf32 = wt->last_tsf32 + (uint32_t)delta_us;
+	}
+	spin_unlock_irqrestore(&wt->lock, flags);
+
+	if (!valid)
+		tsf32 = (uint32_t)div_u64(now_ns, 1000);
+
+	*mac_tsf = tsf32;
+	return 0;
+}
+
+static int wlan_hdd_wondertap_op_set_station_info(
+	void *handle, const enum wondertap_station_action action,
+	struct wondertap_station_info *info)
+{
+	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
+	int ret = 0;
+
+	if (!info)
+		return -EINVAL;
+
+	mutex_lock(&wt->op_lock);
+	switch (action) {
+	case WONDERTAP_STATION_STATE_NEW:
+	case WONDERTAP_STATION_STATE_UPDATE:
+		ret = wlan_hdd_wondertap_peer_add_locked(wt, info->mac);
+		break;
+	case WONDERTAP_STATION_STATE_DEL:
+		ret = wlan_hdd_wondertap_peer_del_locked(wt, info->mac);
+		break;
+	case WONDERTAP_STATION_STATE_QUERY:
+		ret = 0;
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	mutex_unlock(&wt->op_lock);
+	return ret;
+}
+
+static const struct wondertap_ops wlan_hdd_wondertap_ops = {
+	.init = wlan_hdd_wondertap_op_init,
+	.deinit = wlan_hdd_wondertap_op_deinit,
+	.set_freq = wlan_hdd_wondertap_op_set_freq,
+	.set_filter = wlan_hdd_wondertap_op_set_filter,
+	.set_fixed_tx_rate = wlan_hdd_wondertap_op_set_fixed_tx_rate,
+	.set_tx_rate_mask = wlan_hdd_wondertap_op_set_tx_rate_mask,
+	.get_capabilities = wlan_hdd_wondertap_op_get_capabilities,
+	.get_mac_tsf = wlan_hdd_wondertap_op_get_mac_tsf,
+	.set_station_info = wlan_hdd_wondertap_op_set_station_info,
+};
+
+static void wlan_hdd_wondertap_aux_release(struct device *dev)
+{
+	struct auxiliary_device *adev = to_auxiliary_dev(dev);
+	struct wondertap_aux_dev *wt_aux =
+		container_of(adev, struct wondertap_aux_dev, adev);
+
+	kfree(wt_aux);
+}
+
+int wlan_hdd_wondertap_register(struct hdd_context *hdd_ctx)
+{
+	struct wondertap_aux_dev *wt_aux;
+	int ret;
+
+	if (!hdd_ctx)
+		return -EINVAL;
+
+	if (g_wt_aux)
+		return 0;
+
+	mutex_init(&g_wt.op_lock);
+	spin_lock_init(&g_wt.lock);
+	init_completion(&g_wt.tsf_comp);
+	skb_queue_head_init(&g_wt.tx_queue);
+	INIT_WORK(&g_wt.tx_work, wlan_hdd_wondertap_tx_worker);
+
+	g_wt.tx_wq = alloc_ordered_workqueue("wondertap_tx",
+					     WQ_MEM_RECLAIM | WQ_HIGHPRI);
+	if (!g_wt.tx_wq)
+		return -ENOMEM;
+
+	g_wt.hdd_ctx = hdd_ctx;
+
+	wt_aux = kzalloc(sizeof(*wt_aux), GFP_KERNEL);
+	if (!wt_aux) {
+		destroy_workqueue(g_wt.tx_wq);
+		g_wt.tx_wq = NULL;
+		g_wt.hdd_ctx = NULL;
+		return -ENOMEM;
+	}
+
+	wt_aux->adev.name = "wondertap";
+	wt_aux->adev.id = 0;
+	wt_aux->adev.dev.parent = hdd_ctx->parent_dev;
+	wt_aux->adev.dev.release = wlan_hdd_wondertap_aux_release;
+	wt_aux->ver = WONDER_VERSION_3_6_5;
+	wt_aux->wonder_ops = &wlan_hdd_wondertap_ops;
+
+	ret = auxiliary_device_init(&wt_aux->adev);
+	if (ret) {
+		pr_err("auxiliary_device_init failed: %d\n", ret);
+		kfree(wt_aux);
+		destroy_workqueue(g_wt.tx_wq);
+		g_wt.tx_wq = NULL;
+		g_wt.hdd_ctx = NULL;
+		return ret;
+	}
+
+	ret = auxiliary_device_add(&wt_aux->adev);
+	if (ret) {
+		pr_err("auxiliary_device_add failed: %d\n", ret);
+		auxiliary_device_uninit(&wt_aux->adev);
+		destroy_workqueue(g_wt.tx_wq);
+		g_wt.tx_wq = NULL;
+		g_wt.hdd_ctx = NULL;
+		return ret;
+	}
+
+	g_wt_aux = wt_aux;
+	pr_info("registered auxiliary device wlan.wondertap (ver=%d)\n",
+		wt_aux->ver);
+	return 0;
+}
+
+void wlan_hdd_wondertap_unregister(void)
+{
+	struct wondertap_aux_dev *wt_aux = g_wt_aux;
+
+	if (!wt_aux)
+		return;
+
+	g_wt_aux = NULL;
+	auxiliary_device_delete(&wt_aux->adev);
+	auxiliary_device_uninit(&wt_aux->adev);
+
+	if (g_wt.active || g_wt.adapter)
+		wlan_hdd_wondertap_op_deinit(&g_wt, NULL);
+
+	if (g_wt.tx_wq) {
+		skb_queue_purge(&g_wt.tx_queue);
+		destroy_workqueue(g_wt.tx_wq);
+		g_wt.tx_wq = NULL;
+	}
+	g_wt.hdd_ctx = NULL;
+	pr_info("unregistered auxiliary device wlan.wondertap\n");
+}

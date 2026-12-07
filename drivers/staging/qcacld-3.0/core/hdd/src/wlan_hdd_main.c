@@ -112,6 +112,7 @@
 #include "epping_main.h"
 #include "wlan_hdd_data_stall_detection.h"
 #include "wlan_hdd_mpta_helper.h"
+#include "wlan_hdd_wondertap.h"
 
 #include <wlan_hdd_ipa.h>
 #include "hif.h"
@@ -12610,6 +12611,8 @@ void hdd_wlan_exit(struct hdd_context *hdd_ctx)
 
 	hdd_enter();
 
+	wlan_hdd_wondertap_unregister();
+
 	ucfg_dp_wait_complete_tasks();
 	wlan_hdd_destroy_mib_stats_lock();
 	hdd_debugfs_ini_config_deinit(hdd_ctx);
@@ -19128,6 +19131,10 @@ QDF_STATUS hdd_psoc_create_vdevs(struct hdd_context *hdd_ctx)
 	    driver_mode != QDF_GLOBAL_EPPING_MODE &&
 	    !hdd_ctx->config->shutdown_bootskip)
 		hdd_psoc_idle_timer_start(hdd_ctx);
+
+	if (driver_mode != QDF_GLOBAL_FTM_MODE &&
+	    driver_mode != QDF_GLOBAL_EPPING_MODE)
+		wlan_hdd_wondertap_register(hdd_ctx);
 
 	return QDF_STATUS_SUCCESS;
 }

@@ -73,6 +73,7 @@
 #include "wma_eht.h"
 #include <qdf_crypto.h>
 #include "wma_twt.h"
+#include "wlan_hdd_wondertap.h"
 #include "wlan_p2p_cfg_api.h"
 #include "cfg_ucfg_api.h"
 #include "cfg_mlme_sta.h"
@@ -4482,6 +4483,14 @@ static int wma_mgmt_rx_process(void *handle, uint8_t *data,
 
 	wma_mem_endianness_based_copy(qdf_nbuf_data(wbuf),
 			bufp, mgmt_rx_params->buf_len);
+
+	if (unlikely(wlan_hdd_wondertap_is_active()))
+		wlan_hdd_wondertap_rx_mgmt(qdf_nbuf_data(wbuf),
+					   mgmt_rx_params->buf_len,
+					   mgmt_rx_params->chan_freq,
+					   mgmt_rx_params->rssi,
+					   mgmt_rx_params->snr,
+					   mgmt_rx_params->tsf_l32);
 
 	psoc = (struct wlan_objmgr_psoc *)
 				wma_handle->psoc;

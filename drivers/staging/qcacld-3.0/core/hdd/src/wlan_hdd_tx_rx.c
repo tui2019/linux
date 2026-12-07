@@ -61,6 +61,7 @@
 #include "wlan_ipa_ucfg_api.h"
 #include "wlan_hdd_stats.h"
 #include "wlan_psoc_mlme_ucfg_api.h"
+#include "wlan_hdd_wondertap.h"
 
 #ifdef TX_MULTIQ_PER_AC
 #if defined(QCA_LL_TX_FLOW_CONTROL_V2) || defined(QCA_LL_PDEV_TX_FLOW_CONTROL)
@@ -703,6 +704,11 @@ static void __hdd_hard_start_xmit(struct sk_buff *skb,
  */
 netdev_tx_t hdd_hard_start_xmit(struct sk_buff *skb, struct net_device *net_dev)
 {
+	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(net_dev);
+
+	if (unlikely(wlan_hdd_wondertap_is_adapter(adapter)))
+		return wlan_hdd_wondertap_tx(skb, net_dev);
+
 	__hdd_hard_start_xmit(skb, net_dev);
 
 	return NETDEV_TX_OK;
