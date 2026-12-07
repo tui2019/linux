@@ -49,8 +49,8 @@ jobs:
           s = open(p).read()
           old_sig = "static void add_xperm_rule_raw(struct policydb *db, struct type_datum *src, struct type_datum *tgt,\n                               struct class_datum *cls, uint16_t low, uint16_t high, int effect, bool invert)"
           new_sig = "static void add_xperm_rule_raw(struct policydb *db, struct type_datum *src, struct type_datum *tgt,\n                               struct class_datum *cls, uint16_t low, uint16_t high, int effect, bool invert, bool is_nlmsg)"
-          assert old_sig in s, "add_xperm_rule_raw signature not found"
-          s = s.replace(old_sig, new_sig, 1)
+          assert s.count(old_sig) == 2, f"expected 2 add_xperm_rule_raw signatures, got {s.count(old_sig)}"
+          s = s.replace(old_sig, new_sig)
           s = s.replace("add_xperm_rule_raw(db, type, tgt, cls, low, high, effect, invert);", "add_xperm_rule_raw(db, type, tgt, cls, low, high, effect, invert, is_nlmsg);")
           s = s.replace("add_xperm_rule_raw(db, src, type, cls, low, high, effect, invert);", "add_xperm_rule_raw(db, src, type, cls, low, high, effect, invert, is_nlmsg);")
           s = s.replace("add_xperm_rule_raw(db, src, tgt, (struct class_datum *)(node->datum), low, high, effect, invert);", "add_xperm_rule_raw(db, src, tgt, (struct class_datum *)(node->datum), low, high, effect, invert, is_nlmsg);")
