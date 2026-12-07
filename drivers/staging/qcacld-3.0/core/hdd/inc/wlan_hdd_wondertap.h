@@ -49,6 +49,7 @@ void wlan_hdd_wondertap_rx_mgmt(const uint8_t *frame, uint32_t frame_len,
 bool wlan_hdd_wondertap_rx_data_msdu(uint8_t vdev_id,
 				     const uint8_t *data, uint32_t len,
 				     const struct wlan_hdd_wondertap_rx_meta *meta);
+void wlan_hdd_wondertap_rx_mon_skb(struct sk_buff *skb);
 void wlan_hdd_wondertap_rx_filter_status_cb(uint32_t vdev_id, uint32_t status);
 void wlan_hdd_wondertap_tsf_report_cb(uint32_t vdev_id,
 				      uint32_t tsf_low, uint32_t tsf_high,
@@ -98,6 +99,10 @@ wlan_hdd_wondertap_rx_data_msdu(uint8_t vdev_id,
 				const struct wlan_hdd_wondertap_rx_meta *meta)
 {
 	return false;
+}
+
+static inline void wlan_hdd_wondertap_rx_mon_skb(struct sk_buff *skb)
+{
 }
 
 static inline void wlan_hdd_wondertap_rx_filter_status_cb(uint32_t vdev_id,
