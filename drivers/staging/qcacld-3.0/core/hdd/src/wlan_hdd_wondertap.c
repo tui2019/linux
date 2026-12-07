@@ -13,6 +13,7 @@
 #include <linux/atomic.h>
 #include <linux/auxiliary_bus.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
 #include <linux/ktime.h>
@@ -28,6 +29,7 @@
 #include <wlan_hdd_main.h>
 #include <wlan_hdd_wondertap.h>
 #include "wlan_hdd_nan_datapath.h"
+#include "osif_vdev_sync.h"
 
 #include <cds_api.h>
 #include <cdp_txrx_cmn.h>
@@ -1110,6 +1112,7 @@ static int wlan_hdd_wondertap_op_init(void **handle,
 	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
 	struct hdd_context *hdd_ctx;
 	struct hdd_adapter *adapter;
+	struct osif_vdev_sync *vdev_sync = NULL;
 	struct hdd_adapter_create_param create_params = {0};
 	tp_wma_handle wma;
 	uint8_t mac_copy[ETH_ALEN];
@@ -1162,20 +1165,35 @@ static int wlan_hdd_wondertap_op_init(void **handle,
 	       freq, params->channel.bandwidth, mac_copy, params->bssid,
 	       rtnl_held ? 1 : 0);
 
+	ret = osif_vdev_sync_create(hdd_ctx->parent_dev, &vdev_sync);
+	if (ret) {
+		pr_err("osif_vdev_sync_create failed: %d\n", ret);
+		mutex_unlock(&wt->op_lock);
+		return ret;
+	}
+
 	create_params.is_add_virtual_iface = false;
 	adapter = hdd_open_adapter(hdd_ctx, QDF_NDI_MODE, WONDERTAP_IFACE_NAME,
 				   mac_copy, NET_NAME_UNKNOWN, rtnl_held,
 				   &create_params);
 	if (!adapter) {
 		pr_err("hdd_open_adapter(%s, NDI) failed\n", WONDERTAP_IFACE_NAME);
+		osif_vdev_sync_destroy(vdev_sync);
 		mutex_unlock(&wt->op_lock);
 		return -ENOMEM;
 	}
 
+	osif_vdev_sync_register(adapter->dev, vdev_sync);
+
 	ret = hdd_init_nan_data_mode(adapter);
 	if (ret) {
 		pr_err("hdd_init_nan_data_mode failed: %d\n", ret);
+		vdev_sync = osif_vdev_sync_unregister(adapter->dev);
+		if (vdev_sync)
+			osif_vdev_sync_wait_for_ops(vdev_sync);
 		hdd_close_adapter(hdd_ctx, adapter, rtnl_held);
+		if (vdev_sync)
+			osif_vdev_sync_destroy(vdev_sync);
 		mutex_unlock(&wt->op_lock);
 		return ret;
 	}
@@ -1198,6 +1216,9 @@ static int wlan_hdd_wondertap_op_init(void **handle,
 		       freq, ret);
 		goto err_cleanup;
 	}
+
+	/* Allow firmware WMI_VDEV_START_RESP_EVENTID to settle before VDEV ops */
+	msleep(60);
 
 	if (!rtnl_held)
 		rtnl_lock();
@@ -1254,9 +1275,16 @@ err_cleanup:
 	wt->adapter = NULL;
 	spin_unlock_irqrestore(&wt->lock, flags);
 
+	vdev_sync = osif_vdev_sync_unregister(adapter->dev);
+	if (vdev_sync)
+		osif_vdev_sync_wait_for_ops(vdev_sync);
+
 	hdd_stop_adapter(hdd_ctx, adapter);
 	hdd_deinit_adapter(hdd_ctx, adapter, rtnl_held);
 	hdd_close_adapter(hdd_ctx, adapter, rtnl_held);
+
+	if (vdev_sync)
+		osif_vdev_sync_destroy(vdev_sync);
 
 	mutex_unlock(&wt->op_lock);
 	return ret;
@@ -1268,6 +1296,7 @@ static void wlan_hdd_wondertap_op_deinit(void *handle,
 	struct wlan_hdd_wondertap_ctx *wt = &g_wt;
 	struct hdd_context *hdd_ctx;
 	struct hdd_adapter *adapter;
+	struct osif_vdev_sync *vdev_sync;
 	bool rtnl_held;
 	unsigned long flags;
 	uint8_t vdev_id;
@@ -1318,9 +1347,14 @@ static void wlan_hdd_wondertap_op_deinit(void *handle,
 
 	if (hdd_ctx) {
 		rtnl_held = rtnl_is_locked();
+		vdev_sync = osif_vdev_sync_unregister(adapter->dev);
+		if (vdev_sync)
+			osif_vdev_sync_wait_for_ops(vdev_sync);
 		hdd_stop_adapter(hdd_ctx, adapter);
 		hdd_deinit_adapter(hdd_ctx, adapter, rtnl_held);
 		hdd_close_adapter(hdd_ctx, adapter, rtnl_held);
+		if (vdev_sync)
+			osif_vdev_sync_destroy(vdev_sync);
 	}
 
 	pr_info("deinitialized %s (vdev=%u)\n", WONDERTAP_IFACE_NAME, vdev_id);
