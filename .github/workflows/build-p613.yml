@@ -26,7 +26,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             bc bison build-essential ccache clang cpio device-tree-compiler \
-            dwarves flex kmod libclang-dev libelf-dev libssl-dev lld llvm python3 rsync zip
+            dwarves flex kmod libclang-dev libdw-dev libelf-dev libssl-dev lld llvm python3 rsync zip
           # Install Rust >= 1.85.0 + rust-src for GKI CONFIG_RUST=y (Binder/Ashmem Rust)
           rustup toolchain install 1.88.0 --profile minimal --component rust-src
           rustup default 1.88.0
