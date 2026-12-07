@@ -828,6 +828,7 @@ bool wlan_hdd_wondertap_rx_data_msdu(uint8_t vdev_id,
 			return false;
 
 		atomic64_inc(&wt->rx_data_awdl);
+		wlan_hdd_wondertap_maybe_learn_peer(wt, hdr->addr2);
 		wlan_hdd_wondertap_deliver_rx(wt, data, len, freq,
 					      meta->rssi_dbm, tsf64);
 		atomic64_inc(&wt->rx_data_delivered);
@@ -1390,7 +1391,6 @@ static void wlan_hdd_wondertap_teardown_mon_locked(struct wlan_hdd_wondertap_ctx
 	if (!mon_adapter || !owned || !hdd_ctx)
 		return;
 
-	hdd_disable_monitor_mode();
 	mon_sync = osif_vdev_sync_unregister(mon_adapter->dev);
 	if (mon_sync)
 		osif_vdev_sync_wait_for_ops(mon_sync);
@@ -1468,6 +1468,7 @@ static void wlan_hdd_wondertap_setup_mon_locked(struct wlan_hdd_wondertap_ctx *w
 		return;
 	}
 
+	hdd_set_idle_ps_config(hdd_ctx, false);
 	osif_vdev_sync_register(mon_adapter->dev, mon_sync);
 
 	ret = hdd_start_adapter(mon_adapter, rtnl_held);
