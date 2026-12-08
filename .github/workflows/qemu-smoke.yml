@@ -1,6 +1,9 @@
 name: QEMU ARM64 GKI Boot Smoke Test
 
 on:
+  push:
+    branches: [ "android18-7.3-caf-gki" ]
+    paths: [ ".github/workflows/qemu-smoke.yml" ]
   workflow_dispatch:
     inputs:
       run_id:
@@ -21,12 +24,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-arm
 
-      - name: Download GKI Image.gz from run ${{ inputs.run_id }}
+      - name: Download GKI Image.gz from run 48031711909
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p /tmp/gki
-          gh run download "${{ inputs.run_id }}" --repo "${{ github.repository }}" -n p613-android18-7.3-gki-build -D /tmp/gki
+          RUN_ID="${{ inputs.run_id || '48031711909' }}"
+          gh run download "$RUN_ID" --repo "${{ github.repository }}" -n p613-android18-7.3-gki-build -D /tmp/gki
           gunzip -c /tmp/gki/Image.gz > /tmp/gki/Image
           ls -lh /tmp/gki/Image
 
