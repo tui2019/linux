@@ -46,14 +46,14 @@ jobs:
           bindgen --version
           make ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
 
-      - name: Cache ccache
-        uses: actions/cache@v4
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
           key: ${{ runner.os }}-p613-gki-ccache-${{ github.sha }}
           restore-keys: |
             ${{ runner.os }}-p613-gki-ccache-
-          save-always: true
 
       - name: Setup Official KernelSU (tiann/KernelSU main @ 2a60b289, LKM =m)
         run: |
@@ -222,8 +222,26 @@ jobs:
           make -C out M="$PWD/KernelSU/kernel" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC="ccache clang" CONFIG_KSU=m KBUILD_MODPOST_WARN=1 \
             -j$(nproc) modules 2>&1 | tee ksu_lkm.log
-          cc KernelSU/kernel/tools/check_symbol.c -o out/ksu_check_symbol
-          ./out/ksu_check_symbol KernelSU/kernel/kernelsu.ko out/vmlinux
+          # Verify every undefined symbol in kernelsu.ko exists in out/vmlinux
+          python3 -c '
+          import subprocess, sys
+          ko_undef = set(
+              line.split()[-1]
+              for line in subprocess.check_output(["llvm-nm", "-u", "KernelSU/kernel/kernelsu.ko"], text=True).splitlines()
+              if line.strip()
+          )
+          vm_def = set(
+              line.split()[-1]
+              for line in subprocess.check_output(["llvm-nm", "--defined-only", "out/vmlinux"], text=True).splitlines()
+              if line.strip()
+          )
+          missing = sorted(ko_undef - vm_def)
+          print(f"kernelsu.ko undefined symbols: {len(ko_undef)}, missing from vmlinux: {len(missing)}")
+          if missing:
+              print("MISSING:", missing, file=sys.stderr)
+              sys.exit(1)
+          '
+          llvm-strip -d KernelSU/kernel/kernelsu.ko
           ls -lh KernelSU/kernel/kernelsu.ko
 
       - name: Stage GKI Artifacts & Module Inventory
@@ -320,3 +338,10 @@ jobs:
             fastcheck.log
             build.log
             ksu_lkm.log
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ runner.os }}-p613-gki-ccache-${{ github.sha }}
