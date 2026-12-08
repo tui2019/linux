@@ -4,6 +4,8 @@ on:
   workflow_dispatch:
   push:
     branches: [ "android18-7.3-caf-gki" ]
+    paths-ignore:
+      - ".github/workflows/qemu-smoke.yml"
 
 concurrency:
   group: p613-gki-build-${{ github.ref }}
@@ -26,7 +28,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             bc bison build-essential ccache clang cmake cpio device-tree-compiler \
-            flex kmod libclang-dev libdw-dev libelf-dev libssl-dev lld llvm python3 rsync zip zlib1g-dev
+            flex kmod libclang-dev libdw-dev libelf-dev libssl-dev lld llvm python3 qemu-system-arm rsync zip zlib1g-dev
           # Build pahole v1.30 (Ubuntu 24.04's dwarves 1.25 hits MAX_PERCPU_VARS=4096 on Linux 7.3 GKI)
           git clone --depth=1 --recurse-submodules --shallow-submodules -b v1.30 \
             https://github.com/acmel/dwarves.git /tmp/dwarves
@@ -98,6 +100,7 @@ jobs:
           missing=0
           for opt in \
             'CONFIG_ARM64_VA_BITS_39=y' \
+            '# CONFIG_PROVE_LOCKING is not set' \
             'CONFIG_RUST=y' \
             'CONFIG_ANDROID_BINDER_IPC_RUST=y' \
             'CONFIG_ASHMEM_RUST=y' \
@@ -250,6 +253,21 @@ jobs:
           '
           llvm-strip -d KernelSU/kernel/kernelsu.ko
           ls -lh KernelSU/kernel/kernelsu.ko
+
+      - name: QEMU cortex-a55 Early-Boot Sanity Gate
+        run: |
+          set -euo pipefail
+          gunzip -c out/arch/arm64/boot/Image.gz > out/Image.qemu
+          set +e
+          timeout 20 qemu-system-aarch64 \
+            -M virt,gic-version=3 -cpu cortex-a55 -smp 4 -m 2G -nographic \
+            -kernel out/Image.qemu \
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 nokaslr loglevel=7 pstore.compress=none" \
+            > qemu_boot.log 2>&1
+          set -e
+          tail -n 40 qemu_boot.log
+          grep -q "Freeing unused kernel memory" qemu_boot.log || { echo "FAIL: kernel did not finish initcalls in QEMU!"; exit 1; }
+          echo "PASS: GKI Image completed all initcalls cleanly on cortex-a55!"
 
       - name: Stage GKI Artifacts & Module Inventory
         run: |
