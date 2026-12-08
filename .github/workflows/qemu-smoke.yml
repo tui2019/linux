@@ -34,32 +34,15 @@ jobs:
           gunzip -c /tmp/gki/Image.gz > /tmp/gki/Image
           ls -lh /tmp/gki/Image
 
-      - name: Test 1 - cortex-a55 (SM7125 CPU0 ISA, GICv3, EL1)
+      - name: Test 1 - Full cortex-a55 boot (nokaslr + ramoops + pstore.compress=none)
         run: |
           set +e
-          timeout 15 qemu-system-aarch64 \
+          timeout 20 qemu-system-aarch64 \
             -M virt,gic-version=3 -cpu cortex-a55 -smp 4 -m 2G -nographic \
             -kernel /tmp/gki/Image \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 printk.devkmsg=on loglevel=7 ignore_loglevel pstore.compress=none" \
-            2>&1 | head -n 120
-          echo "=== Test 1 exit: $? ==="
-
-      - name: Test 2 - cortex-a76 (SM7125 Gold ISA, GICv3, EL1)
-        run: |
-          set +e
-          timeout 15 qemu-system-aarch64 \
-            -M virt,gic-version=3 -cpu cortex-a76 -smp 4 -m 2G -nographic \
-            -kernel /tmp/gki/Image \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 printk.devkmsg=on loglevel=7 ignore_loglevel pstore.compress=none" \
-            2>&1 | head -n 120
-          echo "=== Test 2 exit: $? ==="
-
-      - name: Test 3 - max (with PAC/BTI/MTE, GICv3, EL1)
-        run: |
-          set +e
-          timeout 15 qemu-system-aarch64 \
-            -M virt,gic-version=3 -cpu max -smp 4 -m 2G -nographic \
-            -kernel /tmp/gki/Image \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 printk.devkmsg=on loglevel=7 ignore_loglevel pstore.compress=none" \
-            2>&1 | head -n 120
-          echo "=== Test 3 exit: $? ==="
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 nokaslr printk.devkmsg=on loglevel=7 pstore.compress=none ramoops.mem_address=0x70000000 ramoops.mem_size=0x100000 ramoops.console_size=0x40000 ramoops.record_size=0x40000" \
+            > /tmp/qemu_full.log 2>&1
+          echo "=== Test 1 exit: $? | lines: $(wc -l < /tmp/qemu_full.log) ==="
+          grep -E "Linux version|KASLR|Dynamic|ramoops|pstore|binder|ashmem|CFI|BUG|Oops|Panic|Kernel panic|WARNING|VFS:|Freeing unused|Run /init" /tmp/qemu_full.log | head -n 80
+          echo "=== TAIL 60 ==="
+          tail -n 60 /tmp/qemu_full.log
