@@ -76,9 +76,6 @@ jobs:
           open(p, "w").write(s)
           print("Patched KernelSU sepolicy.c for AVTAB_XPERMS_NLMSG")
           '
-          ln -sf ../KernelSU/kernel drivers/kernelsu
-          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
-          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
       - name: Configure Kernel (gki_defconfig + p613_gki.config)
         run: |
@@ -105,7 +102,6 @@ jobs:
             'CONFIG_KPROBES=y' \
             'CONFIG_KALLSYMS_ALL=y' \
             'CONFIG_HEADERS_INSTALL=y' \
-            'CONFIG_KSU=m' \
             'CONFIG_SCSI_UFS_QCOM=m' \
             'CONFIG_SC_GCC_7180=m' \
             'CONFIG_PINCTRL_SC7180=m' \
@@ -173,8 +169,7 @@ jobs:
             drivers/usb/typec/manager/ \
             drivers/usb/typec/sm/sm5714/ \
             drivers/muic/ \
-            drivers/battery/ \
-            drivers/kernelsu/ 2>&1 | tee -a fastcheck.log
+            drivers/battery/ 2>&1 | tee -a fastcheck.log
 
       - name: Build GKI Image.gz, SM-P613 DTB, and All .ko Modules (+ modpost)
         run: |
@@ -212,6 +207,16 @@ jobs:
               sys.exit(1)
           '
 
+      - name: Build Official KernelSU LKM (kernelsu.ko)
+        run: |
+          set -euo pipefail
+          make -C out M="$PWD/KernelSU/kernel" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" CONFIG_KSU=m KBUILD_MODPOST_WARN=1 \
+            -j$(nproc) modules 2>&1 | tee ksu_lkm.log
+          cc KernelSU/kernel/tools/check_symbol.c -o out/ksu_check_symbol
+          ./out/ksu_check_symbol KernelSU/kernel/kernelsu.ko out/vmlinux
+          ls -lh KernelSU/kernel/kernelsu.ko
+
       - name: Stage GKI Artifacts & Module Inventory
         run: |
           set -euo pipefail
@@ -219,6 +224,7 @@ jobs:
           cp out/arch/arm64/boot/Image.gz dist/Image.gz
           cp out/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlvewifi.dtb dist/sm7125-samsung-gta4xlvewifi.dtb
           cp out/p613_gki_effective.config dist/p613_gki_effective.config
+          cp KernelSU/kernel/kernelsu.ko dist/kernelsu.ko
 
           # Build clean matching 24 MiB AVB2-footered DTBO image
           cat > out/p613-dtbo.dts << 'EOF'
@@ -304,3 +310,4 @@ jobs:
           path: |
             fastcheck.log
             build.log
+            ksu_lkm.log
