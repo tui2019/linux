@@ -114,6 +114,13 @@ jobs:
             'CONFIG_SCSI_UFS_QCOM=m' \
             'CONFIG_SC_GCC_7180=m' \
             'CONFIG_PINCTRL_SC7180=m' \
+            'CONFIG_PINCTRL_QCOM_SPMI_PMIC=m' \
+            'CONFIG_QCOM_COMMAND_DB=m' \
+            'CONFIG_QCOM_RPMH=m' \
+            'CONFIG_QCOM_RPMHPD=m' \
+            'CONFIG_QCOM_PDC=m' \
+            'CONFIG_REGULATOR_QCOM_RPMH=m' \
+            'CONFIG_INTERCONNECT_QCOM_SC7180=m' \
             'CONFIG_ARM_SMMU=m' \
             'CONFIG_QCOM_Q6V5_PAS=m' \
             'CONFIG_QCOM_SYSMON=m' \
